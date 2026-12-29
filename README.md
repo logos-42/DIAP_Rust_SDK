@@ -121,6 +121,16 @@ cargo run --example ipfs_bidirectional_verification_demo
 - **存储**: IPFS去中心化存储
 - **网络**: libp2p, Iroh P2P通信
 
+## Hermes Agent 平台插件
+
+[`integrations/hermes-diap/`](integrations/hermes-diap/README.md) 提供 Hermes Agent 的 DIAP 平台插件（Hermes Python Plugin SDK，`kind: platform`），把 DIAP 点对点智能体网络接入 Hermes Gateway：入站 DIAP gossip 消息作为 Hermes 对话处理，回复通过同一 gossip 网络发回对端节点。
+
+```bash
+hermes plugins install logos-42/DIAP_Rust_SDK/integrations/hermes-diap
+```
+
+插件使用 `iroh==0.31.0` 原生 gossip，线协议兼容 DIAP Python SDK（`diap-sdk` 的 topic 派生与消息 envelope）；与 Rust SDK 的 iroh 1.4 传输栈不互通。安装、配置、协议格式与测试说明见 [`integrations/hermes-diap/README.md`](integrations/hermes-diap/README.md)。
+
 ## 许可证
 
 MIT License

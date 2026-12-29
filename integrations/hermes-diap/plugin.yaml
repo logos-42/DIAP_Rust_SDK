@@ -1,0 +1,76 @@
+name: hermes-diap
+label: DIAP
+kind: platform
+version: 1.0.0
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=1.1.0"
+description: >
+  DIAP gateway platform adapter for Hermes Agent. Connects the Hermes Gateway to the
+  DIAP (Decentralized Identity Agent Protocol) peer-to-peer agent network over iroh
+  gossip, dispatching inbound DIAP messages as Hermes turns and sending replies back
+  to peer node IDs. Uses the DIAP Python SDK wire envelope and topic derivation.
+author: logos-42
+homepage: https://github.com/logos-42/DIAP_Rust_SDK/tree/master/integrations/hermes-diap
+license: MIT
+provides_tools: []
+provides_hooks: []
+python_dependencies:
+  - "iroh==0.31.0"
+optional_env:
+  - name: DIAP_PEERS
+    description: "Comma-separated bootstrap peers: <64-hex node_id>[@<relay_url>[#<direct_addr>,...]]"
+    prompt: "DIAP bootstrap peers"
+    password: false
+  - name: DIAP_TRANSPORT
+    description: "Transport backend: auto (default, native iroh), diap (full diap-sdk), or loopback (in-memory, tests)"
+    prompt: "DIAP transport (auto/diap/loopback)"
+    password: false
+  - name: DIAP_TOPIC
+    description: "Gossip topic: a 64-char hex 32-byte topic or any string to SHA-256 hash (default: DIAP network topic)"
+    prompt: "DIAP gossip topic"
+    password: false
+  - name: DIAP_IDENTITY_FILE
+    description: "Path to a DIAP KeyManager identity JSON file (Ed25519 privateKey/did) used to attach your did:key to messages"
+    prompt: "DIAP identity file"
+    password: false
+  - name: DIAP_LOOPBACK_NETWORK
+    description: "Loopback network name for in-process tests/demos (default: default)"
+    prompt: "DIAP loopback network"
+    password: false
+  - name: DIAP_NODE_ID
+    description: "Fixed node ID for the loopback transport (testing only; iroh nodes derive their own ID)"
+    prompt: "DIAP loopback node ID"
+    password: false
+  - name: DIAP_HOME_CHANNEL
+    description: "Default peer node ID for proactive/cron delivery"
+    prompt: "DIAP home channel node ID"
+    password: false
+  - name: DIAP_HOME_CHANNEL_NAME
+    description: "Display name for the DIAP home channel"
+    prompt: "DIAP home channel name"
+    password: false
+  - name: DIAP_HOME_CHANNEL_THREAD_ID
+    description: "Thread ID for the DIAP home channel, when the target is a thread"
+    prompt: "DIAP home channel thread ID"
+    password: false
+  - name: DIAP_ALLOWED_USERS
+    description: "Comma-separated peer node IDs allowed to talk to the agent"
+    prompt: "DIAP allowed users"
+    password: false
+  - name: DIAP_ALLOW_ALL_USERS
+    description: "Allow any DIAP peer to trigger the agent (dev only; true/false)"
+    prompt: "DIAP allow all users"
+    password: false
+  - name: DIAP_GROUP_ALLOWED_CHATS
+    description: "Comma-separated DIAP group chat IDs allowed to interact with the agent"
+    prompt: "DIAP allowed group chats"
+    password: false
+  - name: DIAP_DM_POLICY
+    description: "Direct message access policy: pairing (default), allowlist, open or disabled"
+    prompt: "DIAP DM policy"
+    password: false
+  - name: DIAP_GROUP_POLICY
+    description: "Group message access policy: pairing (default), allowlist, open or disabled"
+    prompt: "DIAP group policy"
+    password: false

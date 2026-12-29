@@ -1,0 +1,359 @@
+"""Hermes gateway platform adapter for the DIAP peer-to-peer agent network."""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+
+from hermes_sdk.platform import (
+    ChatInfo,
+    Inbound,
+    Outbound,
+    PlatformSettings,
+    Receipt,
+)
+
+from .identity import Identity, load_identity
+from .protocol import (
+    HERMES_MESSAGE_TYPE,
+    ChatMessage,
+    Envelope,
+    decode_chat_message,
+    new_message_id,
+    normalize_node_id,
+    split_peers,
+)
+from .transport import BaseTransport, create_transport, transport_available
+
+logger = logging.getLogger(__name__)
+
+#: Config keys accepted under ``platforms.diap.extra`` (and seeded from env).
+CONFIG_KEYS = ("peers", "topic", "transport", "identity_file", "loopback_network", "node_id")
+
+_ENV_KEYS = (
+    ("peers", "DIAP_PEERS"),
+    ("topic", "DIAP_TOPIC"),
+    ("transport", "DIAP_TRANSPORT"),
+    ("identity_file", "DIAP_IDENTITY_FILE"),
+    ("loopback_network", "DIAP_LOOPBACK_NETWORK"),
+    ("node_id", "DIAP_NODE_ID"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DiapConfig:
+    """Resolved settings for one DIAP transport connection."""
+
+    peers: tuple[str, ...] = ()
+    topic: str | None = None
+    transport: str = "auto"
+    identity_file: str | None = None
+    loopback_network: str = "default"
+    node_id: str | None = None
+
+
+def _read_secret(services: object | None, name: str) -> str | None:
+    """Read a declared env value through Hermes' scoped secret reader when available."""
+    if services is not None:
+        secrets = getattr(services, "secrets", None)
+        getter = getattr(secrets, "get", None)
+        if callable(getter):
+            try:
+                value = getter(name)
+            except Exception:  # noqa: BLE001 - a missing secret scope behaves like unset
+                value = None
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    env_value = os.environ.get(name)
+    return env_value.strip() if isinstance(env_value, str) and env_value.strip() else None
+
+
+def _extra(settings: PlatformSettings | None) -> Mapping[str, object]:
+    if settings is None:
+        return {}
+    extra = getattr(settings, "extra", None)
+    return extra if isinstance(extra, Mapping) else {}
+
+
+def _pick(extra: Mapping[str, object], services: object | None, key: str, env_name: str) -> object | None:
+    value = extra.get(key)
+    if value not in (None, ""):
+        return value
+    return _read_secret(services, env_name)
+
+
+def seed_from_env(services: object | None) -> dict[str, object]:
+    """Seed ``PlatformConfig.extra`` from declared DIAP_* environment values.
+
+    Returning a non-empty mapping also lets the gateway auto-enable the platform on
+    env-only setups; an empty mapping leaves it off unless ``platforms.diap.enabled``
+    is set in ``config.yaml``.
+    """
+    seeded: dict[str, object] = {}
+    for key, env_name in _ENV_KEYS:
+        value = _read_secret(services, env_name)
+        if value is None:
+            continue
+        if key == "peers":
+            peers = split_peers(value)
+            if peers:
+                seeded[key] = list(peers)
+        elif key == "transport":
+            seeded[key] = value.lower()
+        elif key == "loopback_network":
+            seeded[key] = value
+        elif key == "node_id":
+            seeded[key] = value
+        else:
+            seeded[key] = value
+    return seeded
+
+
+def config_from_sources(
+    services: object | None = None,
+    settings: PlatformSettings | None = None,
+) -> DiapConfig:
+    """Resolve a :class:`DiapConfig` from ``platforms.diap.extra`` then declared env vars."""
+    extra = _extra(settings)
+    peers_value = _pick(extra, services, "peers", "DIAP_PEERS")
+    peers = split_peers(peers_value)
+    topic = _pick(extra, services, "topic", "DIAP_TOPIC")
+    transport_value = _pick(extra, services, "transport", "DIAP_TRANSPORT")
+    transport = str(transport_value or "auto").strip().lower()
+    identity_file = _pick(extra, services, "identity_file", "DIAP_IDENTITY_FILE")
+    loopback_value = _pick(extra, services, "loopback_network", "DIAP_LOOPBACK_NETWORK")
+    loopback_network = str(loopback_value or "default")
+    node_id_value = _pick(extra, services, "node_id", "DIAP_NODE_ID")
+    return DiapConfig(
+        peers=peers,
+        topic=str(topic) if topic not in (None, "") else None,
+        transport=transport,
+        identity_file=str(identity_file) if identity_file not in (None, "") else None,
+        loopback_network=loopback_network,
+        node_id=str(node_id_value) if node_id_value not in (None, "") else None,
+    )
+
+
+def is_available(services: object | None = None, settings: PlatformSettings | None = None) -> bool:
+    """Whether the configured DIAP transport backend can be imported."""
+    try:
+        config = config_from_sources(services, settings)
+    except (TypeError, ValueError):
+        return False
+    return transport_available(config.transport)
+
+
+def is_configured(services: object | None = None, settings: PlatformSettings | None = None) -> bool:
+    """Whether the user has given DIAP any configuration (env or ``platforms.diap``)."""
+    extra = _extra(settings)
+    if any(extra.get(key) not in (None, "", (), []) for key in CONFIG_KEYS):
+        return True
+    home = getattr(settings, "home_channel", None) if settings is not None else None
+    if home is not None:
+        return True
+    return any(_read_secret(services, env_name) is not None for _, env_name in _ENV_KEYS)
+
+
+def create_adapter(services: object | None, settings: PlatformSettings | None) -> "DiapPlatformAdapter":
+    return DiapPlatformAdapter(config_from_sources(services, settings))
+
+
+class DiapPlatformAdapter:
+    """One Hermes gateway connection to the DIAP network.
+
+    Inbound DIAP gossip messages on ``hermes.message`` become :class:`Inbound`
+    records for the gateway; :meth:`send` wraps Hermes replies in the same payload
+    and gossip-broadcasts them to the peer's node ID.
+    """
+
+    def __init__(self, config: DiapConfig, *, transport: BaseTransport | None = None) -> None:
+        self.config = config
+        self._transport = transport
+        self._identity: Identity | None = None
+        self._did: str | None = None
+        self._dispatch: Callable[[Inbound], object] | None = None
+        self._report_failure: object | None = None
+        self._connected = False
+        self._chat_names: dict[str, str] = {}
+
+    @property
+    def node_id(self) -> str:
+        return self._transport.node_id if self._transport is not None else ""
+
+    @property
+    def transport(self) -> BaseTransport | None:
+        return self._transport
+
+    @property
+    def peer_addr(self) -> str:
+        return self._transport.peer_addr if self._transport is not None else ""
+
+    def _load_identity(self) -> Identity | None:
+        if not self.config.identity_file:
+            return None
+        try:
+            return load_identity(self.config.identity_file)
+        except ValueError as exc:
+            logger.warning("DIAP identity disabled: %s", exc)
+            return None
+
+    def _get_transport(self) -> BaseTransport:
+        if self._transport is None:
+            identity = self._identity
+            kind = (self.config.transport or "auto").strip().lower()
+            node_id = self.config.node_id
+            secret_key = None
+            if identity is not None:
+                if identity.private_key is not None:
+                    if kind in ("loopback", "memory"):
+                        node_id = node_id or identity.node_id
+                    elif kind in ("auto", "iroh", "native"):
+                        secret_key = identity.private_key
+            self._transport = create_transport(
+                self.config.transport,
+                topic=self.config.topic,
+                loopback_network=self.config.loopback_network,
+                node_id=node_id,
+                secret_key=secret_key,
+            )
+        return self._transport
+
+    async def connect(
+        self,
+        dispatch: Callable[[Inbound], object],
+        *,
+        report_failure: object,
+        is_reconnect: bool = False,
+    ) -> bool:
+        if self._connected:
+            return True
+        self._dispatch = dispatch
+        self._report_failure = report_failure
+        self._identity = self._load_identity()
+        self._did = self._identity.did if self._identity is not None else None
+        try:
+            transport = self._get_transport()
+        except (RuntimeError, ValueError, ImportError) as exc:
+            logger.error("DIAP transport cannot be created: %s", exc)
+            return False
+        transport.add_handler(HERMES_MESSAGE_TYPE, self._on_transport_message)
+        try:
+            await transport.start()
+        except Exception as exc:  # noqa: BLE001 - report a clean failed connect
+            logger.error("DIAP transport failed to start: %s", exc, exc_info=True)
+            try:
+                await transport.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        for peer in self.config.peers:
+            try:
+                connected = await transport.connect_peer(peer)
+            except Exception as exc:  # noqa: BLE001 - one bad peer must not kill the node
+                logger.warning("DIAP bootstrap peer %s failed: %s", peer, exc)
+                continue
+            if not connected:
+                logger.warning("DIAP bootstrap peer %s was not accepted", peer)
+        self._connected = True
+        logger.info(
+            "DIAP platform connected: node_id=%s transport=%s peers=%d did=%s",
+            self.node_id,
+            type(transport).__name__,
+            len(self.config.peers),
+            self._did or "(none)",
+        )
+        if self.peer_addr:
+            logger.info("DIAP node address: %s", self.peer_addr)
+        return True
+
+    async def disconnect(self) -> None:
+        self._connected = False
+        self._dispatch = None
+        self._report_failure = None
+        transport = self._transport
+        if transport is not None:
+            try:
+                await transport.stop()
+            except Exception as exc:  # noqa: BLE001 - disconnect must always succeed
+                logger.warning("DIAP transport stop failed: %s", exc)
+
+    async def _on_transport_message(self, envelope: Envelope) -> None:
+        if not self._connected or self._dispatch is None:
+            return
+        try:
+            sender = normalize_node_id(envelope.from_node)
+        except ValueError:
+            logger.debug("DIAP ignored envelope with invalid sender %r", envelope.from_node[:32])
+            return
+        if not sender or sender == self.node_id:
+            return
+        try:
+            message = decode_chat_message(envelope.payload, fallback_message_id=new_message_id())
+        except ValueError as exc:
+            logger.debug("DIAP ignored malformed message from %s: %s", sender[:12], exc)
+            return
+        if message is None:
+            return
+        chat_id = message.chat_id or sender
+        if message.chat_name:
+            self._chat_names[chat_id] = message.chat_name
+        inbound = Inbound(
+            chat_id=chat_id,
+            user_id=sender,
+            text=message.text,
+            message_id=message.message_id,
+            thread_id=message.thread_id,
+            chat_type=message.chat_type,
+            chat_name=message.chat_name,
+            user_name=message.user_name,
+            reply_to=message.reply_to,
+            user_id_alt=message.from_did,
+        )
+        try:
+            await self._dispatch(inbound)  # type: ignore[misc]
+        except Exception as exc:  # noqa: BLE001 - dispatch raises only after the connection closes
+            if self._connected:
+                logger.warning("DIAP inbound dispatch failed: %s", exc)
+
+    async def send(self, message: Outbound) -> Receipt:
+        if not self._connected or self._transport is None:
+            return Receipt(False, error="DIAP platform is not connected", never_sent=True)
+        if message.payload is not None:
+            return Receipt(
+                False,
+                error="DIAP platform supports text messages only",
+                never_sent=True,
+                permanent=True,
+            )
+        try:
+            peer = normalize_node_id(message.chat_id)
+        except ValueError as exc:
+            return Receipt(False, error=f"Invalid DIAP chat ID: {exc}", never_sent=True, permanent=True)
+        text = message.text or ""
+        if not text:
+            return Receipt(False, error="DIAP platform cannot send an empty message", never_sent=True, permanent=True)
+        message_id = new_message_id()
+        payload = ChatMessage(
+            text=text,
+            message_id=message_id,
+            thread_id=message.thread_id,
+            reply_to=message.reply_to,
+            from_did=self._did,
+        ).encode()
+        try:
+            sent = await self._transport.send(peer, payload, HERMES_MESSAGE_TYPE)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("DIAP send to %s failed: %s", peer[:12], exc)
+            sent = False
+        if not sent:
+            return Receipt(False, error="DIAP transport could not send the message", never_sent=True)
+        return Receipt(True, message_id=message_id)
+
+    async def get_chat_info(self, chat_id: str) -> ChatInfo:
+        try:
+            peer = normalize_node_id(chat_id)
+        except ValueError:
+            return ChatInfo(name=chat_id or "DIAP", kind="dm")
+        return ChatInfo(name=self._chat_names.get(peer) or f"DIAP {peer[:8]}", kind="dm")
