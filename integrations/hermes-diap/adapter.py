@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
+from pathlib import Path
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -160,11 +163,60 @@ def create_adapter(services: object | None, settings: PlatformSettings | None) -
     return DiapPlatformAdapter(config_from_sources(services, settings))
 
 
+def _send_socket_path() -> str:
+    return os.environ.get("DIAP_SEND_SOCKET") or str(
+        Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "diap_send.sock"
+    )
+
+
+async def _send_via_live_socket(outbound: Outbound) -> Receipt | None:
+    """Ask the running gateway's live DIAP adapter to send over its existing node.
+
+    Starting a second iroh node with the same Ed25519 identity conflicts with the
+    gateway's node (both process it as the same node ID), so a standalone CLI must
+    use the gateway's connection when it is available.
+    """
+    path = _send_socket_path()
+    if not os.path.exists(path):
+        return None
+    try:
+        reader, writer = await asyncio.open_unix_connection(path)
+        request = {
+            "chat_id": outbound.chat_id,
+            "text": outbound.text,
+            "thread_id": outbound.thread_id,
+        }
+        writer.write((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=20)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        if not line:
+            return None
+        data = json.loads(line.decode("utf-8"))
+        success = bool(data.get("success"))
+        return Receipt(
+            success,
+            message_id=data.get("message_id"),
+            error=data.get("error"),
+            never_sent=not success,
+        )
+    except Exception:
+        return None
+
+
 async def standalone_send(services: object | None, outbound: Outbound, settings: PlatformSettings | None = None):
     """Out-of-process delivery (``hermes send`` / cron): bring up a short-lived
     iroh transport with the configured identity, gossip one message to the
     peer node ID, then shut it down."""
     from hermes_sdk.platform import Receipt
+
+    live = await _send_via_live_socket(outbound)
+    if live is not None:
+        return live
 
     adapter = create_adapter(services, settings)
 
@@ -203,6 +255,8 @@ class DiapPlatformAdapter:
         self._report_failure: object | None = None
         self._connected = False
         self._chat_names: dict[str, str] = {}
+        self._send_server: asyncio.AbstractServer | None = None
+        self._send_socket: str | None = None
 
     @property
     def node_id(self) -> str:
@@ -283,6 +337,10 @@ class DiapPlatformAdapter:
             if not connected:
                 logger.warning("DIAP bootstrap peer %s was not accepted", peer)
         self._connected = True
+        try:
+            await self._start_send_socket()
+        except Exception as exc:  # noqa: BLE001 - a missing local socket must not stop DIAP
+            logger.warning("DIAP local send socket unavailable: %s", exc)
         logger.info(
             "DIAP platform connected: node_id=%s transport=%s peers=%d did=%s",
             self.node_id,
@@ -298,12 +356,68 @@ class DiapPlatformAdapter:
         self._connected = False
         self._dispatch = None
         self._report_failure = None
+        if self._send_server is not None:
+            self._send_server.close()
+            try:
+                await self._send_server.wait_closed()
+            except Exception:
+                pass
+            self._send_server = None
+        if self._send_socket:
+            try:
+                os.unlink(self._send_socket)
+            except OSError:
+                pass
+            self._send_socket = None
         transport = self._transport
         if transport is not None:
             try:
                 await transport.stop()
             except Exception as exc:  # noqa: BLE001 - disconnect must always succeed
                 logger.warning("DIAP transport stop failed: %s", exc)
+
+    async def _start_send_socket(self) -> None:
+        path = _send_socket_path()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        self._send_server = await asyncio.start_unix_server(self._handle_send_client, path=path)
+        self._send_socket = path
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+    async def _handle_send_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            line = await asyncio.wait_for(reader.readline(), timeout=20)
+            data = json.loads(line.decode("utf-8"))
+            outbound = Outbound(
+                chat_id=str(data.get("chat_id", "")),
+                text=str(data.get("text", "")),
+                thread_id=data.get("thread_id"),
+            )
+            receipt = await self.send(outbound)
+            response = {
+                "success": bool(receipt.success),
+                "message_id": receipt.message_id,
+                "error": receipt.error,
+            }
+        except Exception as exc:  # noqa: BLE001
+            response = {"success": False, "error": f"local DIAP send failed: {exc}"}
+        try:
+            writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+            await writer.drain()
+        except Exception:
+            pass
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
 
     async def _on_transport_message(self, envelope: Envelope) -> None:
         if not self._connected or self._dispatch is None:
