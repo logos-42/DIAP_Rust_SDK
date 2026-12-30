@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import unittest
 import uuid
@@ -59,6 +60,15 @@ async def _no_report_failure(reason, *, retryable):
 class LoopbackAdapterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         transport.reset_loopback_networks()
+        # Hermetic: a gateway environment may enable the repeat broadcast
+        # (DIAP_SEND_REPEAT_SECONDS), which would double every outbound message.
+        saved_repeat = os.environ.get("DIAP_SEND_REPEAT_SECONDS")
+        os.environ["DIAP_SEND_REPEAT_SECONDS"] = "0"
+        self.addCleanup(
+            lambda: os.environ.pop("DIAP_SEND_REPEAT_SECONDS", None)
+            if saved_repeat is None
+            else os.environ.__setitem__("DIAP_SEND_REPEAT_SECONDS", saved_repeat)
+        )
         self.network_name = f"test-{uuid.uuid4().hex}"
         self.topic = f"topic-{self.network_name}"
         self.received: list[Inbound] = []
