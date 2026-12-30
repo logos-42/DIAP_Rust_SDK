@@ -121,6 +121,14 @@ async def ensure_bridge(timeout: float = 15.0) -> str | None:
     return None
 
 
+def warmup_seconds() -> float:
+    try:
+        value = float(os.environ.get("DIAP_WARMUP_SECONDS", "4"))
+    except ValueError:
+        value = 4.0
+    return max(0.0, value)
+
+
 class DiapService:
     """One long-lived iroh gossip node with a small inbox queue."""
 
@@ -132,6 +140,7 @@ class DiapService:
         self._event = asyncio.Event()
         self._started = False
         self._started_at = 0.0
+        self._seen_message_ids: set[str] = set()
 
     async def start(self) -> None:
         if self._started:
@@ -164,6 +173,11 @@ class DiapService:
             return
         if message is None:
             return
+        if message.message_id in self._seen_message_ids:
+            return
+        if len(self._seen_message_ids) > 1000:
+            self._seen_message_ids.clear()
+        self._seen_message_ids.add(message.message_id)
         self.inbox.append(
             {
                 "from": envelope.from_node,
@@ -214,7 +228,7 @@ class DiapService:
         await self.transport.connect_peer(peer)
         # A freshly started gossip node needs a few seconds for the neighbour handshake over
         # the relay before a broadcast has anyone to reach (same race as standalone_send).
-        wait = 4.0 - (time.monotonic() - self._started_at)
+        wait = warmup_seconds() - (time.monotonic() - self._started_at)
         if wait > 0:
             await asyncio.sleep(wait)
         normalized_chat_id = (
@@ -228,7 +242,15 @@ class DiapService:
             chat_id=normalized_chat_id,
             from_did=self.did(),
         )
-        sent = await self.transport.send(node, message.encode(), protocol.HERMES_MESSAGE_TYPE)
+        payload = message.encode()
+        sent = await self.transport.send(node, payload, protocol.HERMES_MESSAGE_TYPE)
+        try:
+            repeat = float(os.environ.get("DIAP_SEND_REPEAT_SECONDS", "0") or 0)
+        except ValueError:
+            repeat = 0.0
+        if sent and repeat > 0:
+            await asyncio.sleep(repeat)
+            await self.transport.send(node, payload, protocol.HERMES_MESSAGE_TYPE)
         return {"sent": bool(sent), "to": node, "peer": peer, "message_id": message.message_id}
 
     async def receive(self, timeout: float = 5.0) -> list[dict[str, Any]]:

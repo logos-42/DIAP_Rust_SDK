@@ -258,6 +258,7 @@ class DiapPlatformAdapter:
         self._chat_names: dict[str, str] = {}
         self._send_server: asyncio.AbstractServer | None = None
         self._send_socket: str | None = None
+        self._seen_message_ids: set[str] = set()
 
     @property
     def node_id(self) -> str:
@@ -437,6 +438,11 @@ class DiapPlatformAdapter:
             return
         if message is None:
             return
+        if message.message_id in self._seen_message_ids:
+            return
+        if len(self._seen_message_ids) > 1000:
+            self._seen_message_ids.clear()
+        self._seen_message_ids.add(message.message_id)
         chat_id = message.chat_id or sender
         if message.chat_name:
             self._chat_names[chat_id] = message.chat_name
@@ -495,6 +501,13 @@ class DiapPlatformAdapter:
         ).encode()
         try:
             sent = await self._transport.send(peer, payload, HERMES_MESSAGE_TYPE)
+            try:
+                repeat = float(os.environ.get("DIAP_SEND_REPEAT_SECONDS", "0") or 0)
+            except ValueError:
+                repeat = 0.0
+            if sent and repeat > 0:
+                await asyncio.sleep(repeat)
+                await self._transport.send(peer, payload, HERMES_MESSAGE_TYPE)
         except Exception as exc:  # noqa: BLE001
             logger.warning("DIAP send to %s failed: %s", peer[:12], exc)
             sent = False
