@@ -27,7 +27,15 @@ async def run(args: argparse.Namespace) -> int:
         if result is not None:
             print(json.dumps(result, ensure_ascii=False, indent=2)); return 0
     if args.command == "send":
-        result = await bridge_call("send", rpc_timeout=30, to=args.to, text=args.text)
+        result = await bridge_call(
+            "send",
+            rpc_timeout=30,
+            to=args.to,
+            text=args.text,
+            chat_id=args.chat_id,
+            thread_id=args.thread_id,
+            reply_to=args.reply_to,
+        )
         if result is not None:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("sent") else 1
@@ -48,7 +56,13 @@ async def run(args: argparse.Namespace) -> int:
             print(json.dumps({"peers": list(service.config.peers)}, ensure_ascii=False, indent=2))
             return 0
         if args.command == "send":
-            result = await service.send(args.to, args.text)
+            result = await service.send(
+                args.to,
+                args.text,
+                chat_id=args.chat_id,
+                thread_id=args.thread_id,
+                reply_to=args.reply_to,
+            )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("sent") else 1
         if args.command == "receive":
@@ -69,6 +83,9 @@ def main() -> int:
     p_send = sub.add_parser("send")
     p_send.add_argument("to")
     p_send.add_argument("text")
+    p_send.add_argument("--chat-id", default=None, help="Group/coordinator node id (omitted = DM to peer)")
+    p_send.add_argument("--thread-id", default=None)
+    p_send.add_argument("--reply-to", default=None, help="message_id this message replies to")
     p_recv = sub.add_parser("receive")
     p_recv.add_argument("--timeout", type=float, default=5.0)
     args = parser.parse_args()

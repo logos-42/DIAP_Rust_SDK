@@ -40,15 +40,6 @@ def _load_core():
 identity_mod, protocol, transport_mod = _load_core()
 
 
-def warmup_seconds() -> float:
-    """Seconds a fresh node waits before its first broadcast (DIAP_WARMUP_SECONDS)."""
-    try:
-        return max(0.0, float(os.environ.get("DIAP_WARMUP_SECONDS", "4") or 4))
-    except ValueError:
-        return 4.0
-
-
-
 @dataclass
 class DiapConfig:
     identity_file: str
@@ -209,19 +200,32 @@ class DiapService:
             return f"{target.node_id}@{self.config.relay}"
         return str(target)
 
-    async def send(self, to: str, text: str) -> dict[str, Any]:
+    async def send(
+        self,
+        to: str,
+        text: str,
+        chat_id: str | None = None,
+        thread_id: str | None = None,
+        reply_to: str | None = None,
+    ) -> dict[str, Any]:
         await self.start()
         peer = self.resolve_peer(to)
         node = protocol.parse_peer_address(peer).node_id
         await self.transport.connect_peer(peer)
         # A freshly started gossip node needs a few seconds for the neighbour handshake over
         # the relay before a broadcast has anyone to reach (same race as standalone_send).
-        wait = warmup_seconds() - (time.monotonic() - self._started_at)
+        wait = 4.0 - (time.monotonic() - self._started_at)
         if wait > 0:
             await asyncio.sleep(wait)
+        normalized_chat_id = (
+            protocol.normalize_node_id(chat_id) if chat_id and str(chat_id).strip() else None
+        )
         message = protocol.ChatMessage(
             text=text,
             message_id=protocol.new_message_id(),
+            thread_id=(str(thread_id) if thread_id else None),
+            reply_to=(str(reply_to) if reply_to else None),
+            chat_id=normalized_chat_id,
             from_did=self.did(),
         )
         sent = await self.transport.send(node, message.encode(), protocol.HERMES_MESSAGE_TYPE)

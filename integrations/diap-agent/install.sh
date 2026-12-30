@@ -14,6 +14,22 @@ PYTHON=${DIAP_PYTHON:-python3}
 say() { printf '%s\n' "==> $*"; }
 die() { printf '%s\n' "error: $*" >&2; exit 1; }
 
+if [ "${1:-}" = "--check-update" ]; then
+    command -v git >/dev/null 2>&1 || die "git not found"
+    export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=15
+    local_ver=$(cat "$DEST/VERSION" 2>/dev/null || printf 'unknown')
+    remote_sha=$(git ls-remote "$REPO_URL" "refs/heads/$REF" 2>/dev/null | cut -f1 | cut -c1-7 || true)
+    latest_tag=$(git ls-remote --tags --refs --sort=-v:refname "$REPO_URL" 2>/dev/null | sed 's|.*refs/tags/||' | tail -n 1 || true)
+    [ -n "$remote_sha" ] || die "cannot reach $REPO_URL"
+    if [ "$local_ver" = "$remote_sha" ]; then
+        say "up to date: $local_ver (latest tag: ${latest_tag:-none})"
+    else
+        say "update available: local=$local_ver remote=$remote_sha (latest tag: ${latest_tag:-none})"
+        say "re-run the installer to update: sh $0"
+    fi
+    exit 0
+fi
+
 command -v "$PYTHON" >/dev/null 2>&1 || die "$PYTHON not found"
 command -v git >/dev/null 2>&1 || die "git not found"
 
@@ -38,6 +54,13 @@ say "Installing DIAP core to $DEST"
 mkdir -p "$DEST/hermes_diap" "$BIN"
 cp "$SRC/diap_service.py" "$SRC/diap_mcp.py" "$SRC/diap_cli.py" "$SRC/diap_bridge.py" "$DEST/"
 cp "$SRC/../hermes-diap/"*.py "$DEST/hermes_diap/"
+VERSION_STR=""
+repo_root=$(CDPATH= cd -- "$SRC/../.." 2>/dev/null && pwd || true)
+if [ -n "$repo_root" ] && [ -d "$repo_root/.git" ]; then
+    VERSION_STR=$(git -C "$repo_root" rev-parse --short HEAD 2>/dev/null || true)
+fi
+[ -n "$VERSION_STR" ] || VERSION_STR="unknown"
+printf '%s\n' "$VERSION_STR" > "$DEST/VERSION"
 
 if [ ! -x "$DEST/venv/bin/python" ]; then
     say "Creating Python environment"

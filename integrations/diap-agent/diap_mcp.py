@@ -52,6 +52,11 @@ TOOLS = [
             {
                 "to": {"type": "string", "description": "64-hex node ID or node@relay peer address"},
                 "text": {"type": "string", "description": "Message text"},
+                "chat_id": {
+                    "type": "string",
+                    "description": "Optional group/coordinator node ID; omitted = DM to the peer",
+                },
+                "thread_id": {"type": "string", "description": "Optional thread ID"},
             },
             ["to", "text"],
         ),
@@ -93,7 +98,14 @@ async def _call_tool(service: DiapService, name: str, arguments: dict[str, Any])
         text = str(arguments.get("text", ""))
         if not to or not text:
             raise ValueError("diap_send requires non-empty 'to' and 'text'")
-        result = await bridge_call("send", rpc_timeout=30, to=to, text=text)
+        result = await bridge_call(
+            "send",
+            rpc_timeout=30,
+            to=to,
+            text=text,
+            chat_id=arguments.get("chat_id"),
+            thread_id=arguments.get("thread_id"),
+        )
         if result is None:
             raise RuntimeError("DIAP bridge unavailable")
         if not result.get("sent"):

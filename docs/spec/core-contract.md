@@ -26,15 +26,39 @@ iroh gossip (IrohGossipTransport)
 - 内层 `{"v":1,"kind":"message","text","message_id","chat_type",...}`；`chat_id` 省缺即回复发送方；`kind != "message"` 忽略（给 ack 留位）。
 - 纯文本 payload 当消息；空文本或无 `text` 的 JSON 忽略。
 
-## 3. 投递语义
+## 3. 投递语义（含 ack 帧格式 v1）
 
 gossip 是尽力而为、无离线重投的：对端不在线/重启窗口内的帧会丢，且**不保证首次连接后的第一条到达**。
 
 - 消息带上 `message_id`（`hermes-<uuid4hex>`），接收方按 `message_id` 去重（至少对短时窗口/最近 N 条）。
-- 需要可靠投递的推送侧（`hermes send` / cron / 脚本）：发送后等待对端 ack（`kind:"ack"`，`reply_to:<message_id>`），
-  超时（建议默认 30 s，可配）未收到则重发，最多 3 次，仍失败则报告失败而不是 `sent:true` 了事。
+- 需要可靠投递的推送侧（`hermes send` / cron / 脚本）：发送后等待对端 ack，超时（默认 30 s，可配）未收到则用
+  **同一个 `message_id`** 重发，最多 3 次，仍失败则报告失败而不是 `sent:true` 了事。
 - 双向会话里，收到对方消息即视为该会话可达；首次主动推送仍要按上面重发。
-- 接收方对 `kind:"ack"` 的消息静默忽略（不触发 agent turn）。
+
+### ack 帧（`kind:"ack"`）
+
+内层 payload，直接 gossip 回原发送方 node（`chat_id` 不写，`to` = 原 `from`）：
+
+```json
+{"v":1,"kind":"ack","message_id":"hermes-<uuid4hex>","reply_to":"<被确认的 message_id>"}
+```
+
+| 字段 | 规则 |
+|---|---|
+| `v` | 1 |
+| `kind` | 固定 `"ack"` |
+| `message_id` | ack 自己的唯一 ID（`hermes-<uuid4hex>`） |
+| `reply_to` | 被确认消息的 `message_id`（必填） |
+| `text` | 不带；带了也忽略 |
+
+规则：
+- 接收方解码到 `kind:"ack"` 时：不当作聊天消息、不触发 agent turn；把 `(from_node, reply_to)` 记为"已确认"，
+  让等待中的发送侧（`send --wait-ack` / `hermes send`）立刻返回成功。`decode_chat_message` 仍返回 `None`（不打扰现有适配层），
+  ack 由传输层/发送侧单独登记。
+- 重复收到同一 ack（重发导致）幂等忽略。
+- 只在成功解码出一条正常消息（`kind:"message"` 且 `text` 非空）后回 ack；解码忽略的帧不回 ack。
+- 未实现 ack 的旧客户端不回 ack：发送侧超时后按普通发送处理，不报错（向后兼容）。
+
 
 ## 4. Core 本地接口（bridge）
 
@@ -66,8 +90,7 @@ Python 侧（供适配层直接 import）：
 - `DIAP_PEERS`：逗号分隔的静态 peer（`node_id[@relay_url][#direct...]`）。
 - `DIAP_PEERS_FILE`：可选文件，默认 `$HERMES_HOME/diap_peers.txt`；一行一个 peer，`#` 开头为注释。
   keepalive 时重读，未登记过的 node 会 `connect_peer` 加入，**新增 bridge/节点无需重启 gateway**（`a3faede`）。
-- keepalive 周期由 `DIAP_KEEPALIVE_SECONDS` 控制（默认 60，0 关闭）；只重读 peers 文件，**不做 gossip 重订阅**（每 tick 调 `_resubscribe()` 会 cancel sender 并丢邻居状态，导致入站帧全部收不到——2026-12-30 实测）。
-- 新 node 首次广播前的 warmup 由 `DIAP_WARMUP_SECONDS` 控制（默认 4s，0 关闭），避免邻居握手未完成时广播丢失。
+- keepalive 周期由 `DIAP_KEEPALIVE_SECONDS` 控制（默认 60，0 关闭），同时做 gossip 定时重订阅。
 - 出站前若目标在 `DIAP_PEERS` 中，先 `connect_peer` 重新登记节点/邻居再广播（`25ae759`），
   避免 bridge 重启后 gateway 本地 broadcast 成功但邻居丢失。
 - peer 的 relay 以对方 `diap address` 的 `peer_addr` 为准（relay 可能是 euw1/use1/aps1，写死旧值会连不上）；
@@ -86,9 +109,10 @@ Python 侧（供适配层直接 import）：
 
 ## 7. 待办 / 未决
 
-- [ ] bridge `send` 支持 `chat_id`/`thread_id` 透传（当前 `DiapService.send` 只带 text）。
-- [ ] bridge 首条消息等待 gossip 邻居就绪（实测 bridge 冷启动后首条 `sent:true` 但对方未收到，重发即到）。
+- [x] bridge `send` 支持 `chat_id`/`thread_id` 透传（bridge/CLI/MCP 均已支持，`chat_id` 校验为 64 位 node ID，接受 `diap:` 前缀）。
+- [x] bridge 首条消息等待 gossip 邻居就绪（`5c7b872`，冷启动 4 s warmup）。
 - [x] Gateway 动态 peer：`DIAP_PEERS_FILE`（默认 `$HERMES_HOME/diap_peers.txt`）在 keepalive 时重读并 `connect_peer`，新增 bridge 无需重启 gateway。
-- [ ] ack/重发（见 §3）与 `message_id` 去重。
-- [ ] `install.sh --check-update` 与 tag 约定落地。
-- [ ] bridge 被两个进程同时拉起时的互斥（锁文件）——目前靠先连 socket 判断，有竞态窗口。
+- [ ] ack/重发（见 §3，格式已定 v1）与 `message_id` 去重——Hermes 适配层一半待 bolloon。
+- [x] `install.sh --check-update`（对比本地 `$DIAP_HOME/VERSION` 与远端 `REF` head 短 sha；安装时写 VERSION，跑在 checkout 里取 `git rev-parse --short HEAD`）。
+- [ ] 打 tag（单点版本约定的 tag 尚未创建）。
+- [x] bridge 被两个进程同时拉起时的互斥（`bridge.sock.lock` + `flock LOCK_EX|LOCK_NB`，第二个进程直接退出 1）。

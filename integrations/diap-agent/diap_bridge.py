@@ -8,6 +8,7 @@ node with the same Ed25519 identity.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import sys
@@ -19,6 +20,17 @@ from diap_service import DiapService, bridge_socket_path
 async def main() -> int:
     path = bridge_socket_path()
     Path(path).parent.mkdir(parents=True, exist_ok=True)
+    # Only one bridge daemon per DIAP_HOME: a second one would start a second iroh node
+    # with the same identity and steal the socket.
+    lock_path = f"{path}.lock"
+    lock_file = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"diap bridge already running (lock {lock_path})", file=sys.stderr, flush=True)
+        return 1
+    lock_file.write(str(os.getpid()))
+    lock_file.flush()
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -41,7 +53,13 @@ async def main() -> int:
             elif cmd == "peers":
                 result = {"peers": list(service.config.peers)}
             elif cmd == "send":
-                result = await service.send(str(request.get("to", "")), str(request.get("text", "")))
+                result = await service.send(
+                    str(request.get("to", "")),
+                    str(request.get("text", "")),
+                    chat_id=request.get("chat_id"),
+                    thread_id=request.get("thread_id"),
+                    reply_to=request.get("reply_to"),
+                )
             elif cmd == "receive":
                 result = {"messages": await service.receive(timeout=float(request.get("timeout", 5)))}
             elif cmd == "stop":
