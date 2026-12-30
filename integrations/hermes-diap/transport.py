@@ -263,6 +263,27 @@ class IrohGossipTransport(BaseTransport):
             self._sender = None
             self._callback = None
             raise
+        # Gossip neighbours go stale after idle time: outbound broadcast still works while
+        # inbound frames silently stop arriving. Re-subscribing periodically re-forms the
+        # mesh. DIAP_KEEPALIVE_SECONDS=0 disables the loop.
+        self._schedule(self._keepalive_loop())
+
+    async def _keepalive_loop(self) -> None:
+        try:
+            interval = float(os.environ.get("DIAP_KEEPALIVE_SECONDS", "60") or 60)
+        except ValueError:
+            interval = 60.0
+        if interval <= 0:
+            return
+        while self._running:
+            await asyncio.sleep(interval)
+            if not self._running:
+                return
+            try:
+                await self._resubscribe()
+                logger.debug("DIAP gossip keepalive: resubscribed (%d peer(s))", len(self._peers))
+            except Exception as exc:  # noqa: BLE001 - keepalive must never kill the transport
+                logger.warning("DIAP gossip keepalive failed: %s", _describe_error(exc))
 
     async def _resubscribe(self) -> None:
         if not self._running or self._gossip is None or self._callback is None:
