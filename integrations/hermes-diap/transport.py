@@ -19,6 +19,7 @@ import hashlib
 import importlib.util
 import logging
 import os
+from pathlib import Path
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -182,6 +183,14 @@ class _IrohGossipCallback:
         transport._receive_raw(content)
 
 
+def _peers_file_path() -> str:
+    explicit = os.environ.get("DIAP_PEERS_FILE")
+    if explicit:
+        return explicit
+    home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+    return str(Path(home) / "diap_peers.txt")
+
+
 class IrohGossipTransport(BaseTransport):
     """Gossip transport built directly on ``iroh==0.31.0``.
 
@@ -263,10 +272,38 @@ class IrohGossipTransport(BaseTransport):
             self._sender = None
             self._callback = None
             raise
+        # Optional dynamic peer file: lines are node_id@relay addresses. The
+        # gateway does not need a restart when a new bridge is added.
+        try:
+            await self._sync_peer_file()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("DIAP peers file sync failed: %s", _describe_error(exc))
         # Gossip neighbours go stale after idle time: outbound broadcast still works while
         # inbound frames silently stop arriving. Re-subscribing periodically re-forms the
         # mesh. DIAP_KEEPALIVE_SECONDS=0 disables the loop.
         self._schedule(self._keepalive_loop())
+
+    async def _sync_peer_file(self) -> None:
+        path = _peers_file_path()
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.warning("DIAP cannot read peers file %s: %s", path, exc)
+            return
+        for raw in lines:
+            spec = raw.strip()
+            if not spec or spec.startswith("#"):
+                continue
+            try:
+                peer = parse_peer_address(spec)
+            except ValueError as exc:
+                logger.warning("DIAP peers file ignored %r: %s", spec, exc)
+                continue
+            if peer.node_id not in self._peers:
+                logger.info("DIAP peers file adding peer %s", peer.node_id[:12])
+                await self.connect_peer(spec)
 
     async def _keepalive_loop(self) -> None:
         try:
@@ -280,6 +317,7 @@ class IrohGossipTransport(BaseTransport):
             if not self._running:
                 return
             try:
+                await self._sync_peer_file()
                 await self._resubscribe()
                 logger.debug("DIAP gossip keepalive: resubscribed (%d peer(s))", len(self._peers))
             except Exception as exc:  # noqa: BLE001 - keepalive must never kill the transport

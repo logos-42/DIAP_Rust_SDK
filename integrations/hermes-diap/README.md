@@ -127,6 +127,8 @@ Everything can be set through `~/.hermes/.env` (or the dashboard's channel setti
 | Variable | Description |
 | --- | --- |
 | `DIAP_PEERS` | Comma-separated bootstrap peers: `node_id[@relay_url][#direct_addr1,direct_addr2]` |
+| `DIAP_PEERS_FILE` | Optional file (default `$HERMES_HOME/diap_peers.txt`, one peer per line, `#` comments); re-read on keepalive so new peers join without gateway restart |
+| `DIAP_KEEPALIVE_SECONDS` | Periodic gossip resubscribe/peer-file sync interval (default 60; 0 disables) |
 | `DIAP_TRANSPORT` | `auto` (default, native iroh), `diap` (full `diap-sdk` when installed), `loopback` (in-memory, tests) |
 | `DIAP_TOPIC` | Gossip topic: 64-char hex or string to hash (default: DIAP network topic) |
 | `DIAP_IDENTITY_FILE` | Path to a DIAP identity JSON file (pins node ID and attaches `did:key`) |

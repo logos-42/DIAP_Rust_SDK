@@ -71,6 +71,7 @@ Python 侧（供适配层直接 import）：
 
 - [ ] bridge `send` 支持 `chat_id`/`thread_id` 透传（当前 `DiapService.send` 只带 text）。
 - [ ] bridge 首条消息等待 gossip 邻居就绪（实测 bridge 冷启动后首条 `sent:true` 但对方未收到，重发即到）。
+- [x] Gateway 动态 peer：`DIAP_PEERS_FILE`（默认 `$HERMES_HOME/diap_peers.txt`）在 keepalive 时重读并 `connect_peer`，新增 bridge 无需重启 gateway。
 - [ ] ack/重发（见 §3）与 `message_id` 去重。
 - [ ] `install.sh --check-update` 与 tag 约定落地。
 - [ ] bridge 被两个进程同时拉起时的互斥（锁文件）——目前靠先连 socket 判断，有竞态窗口。
