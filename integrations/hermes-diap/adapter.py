@@ -26,6 +26,7 @@ from .protocol import (
     decode_chat_message,
     new_message_id,
     normalize_node_id,
+    parse_peer_address,
     split_peers,
 )
 from .transport import BaseTransport, create_transport, transport_available
@@ -474,6 +475,16 @@ class DiapPlatformAdapter:
         text = message.text or ""
         if not text:
             return Receipt(False, error="DIAP platform cannot send an empty message", never_sent=True, permanent=True)
+        # Re-register the configured peer address before broadcasting. A bridge
+        # restarted after the gateway can drop its gossip neighbor; a local
+        # broadcast would otherwise return success without reaching it.
+        for configured in self.config.peers:
+            try:
+                if parse_peer_address(configured).node_id == peer:
+                    await self._transport.connect_peer(configured)
+                    break
+            except ValueError:
+                continue
         message_id = new_message_id()
         payload = ChatMessage(
             text=text,
