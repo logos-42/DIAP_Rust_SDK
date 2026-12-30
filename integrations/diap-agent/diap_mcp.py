@@ -19,7 +19,7 @@ import json
 import sys
 from typing import Any
 
-from diap_service import DiapService
+from diap_service import DiapService, bridge_call, ensure_bridge
 
 SERVER_NAME = "diap-agent"
 SERVER_VERSION = "0.1.0"
@@ -72,30 +72,40 @@ TOOLS = [
 
 
 async def _call_tool(service: DiapService, name: str, arguments: dict[str, Any]) -> str:
+    await ensure_bridge()
     if name == "diap_status":
-        return json.dumps(await service.status(), ensure_ascii=False, indent=2)
+        result = await bridge_call("status")
+        if result is None:
+            raise RuntimeError("DIAP bridge unavailable")
+        return json.dumps(result, ensure_ascii=False, indent=2)
     if name == "diap_address":
-        await service.start()
-        return json.dumps(
-            {"node_id": service.node_id(), "did": service.did(), "peer_addr": service.address()},
-            ensure_ascii=False,
-            indent=2,
-        )
+        result = await bridge_call("address")
+        if result is None:
+            raise RuntimeError("DIAP bridge unavailable")
+        return json.dumps(result, ensure_ascii=False, indent=2)
     if name == "diap_peers":
-        return json.dumps({"peers": list(service.config.peers)}, ensure_ascii=False, indent=2)
+        result = await bridge_call("peers")
+        if result is None:
+            raise RuntimeError("DIAP bridge unavailable")
+        return json.dumps(result, ensure_ascii=False, indent=2)
     if name == "diap_send":
         to = str(arguments.get("to", "")).strip()
         text = str(arguments.get("text", ""))
         if not to or not text:
             raise ValueError("diap_send requires non-empty 'to' and 'text'")
-        result = await service.send(to, text)
+        result = await bridge_call("send", rpc_timeout=30, to=to, text=text)
+        if result is None:
+            raise RuntimeError("DIAP bridge unavailable")
         if not result.get("sent"):
             raise RuntimeError(f"DIAP send failed: {result}")
         return json.dumps(result, ensure_ascii=False, indent=2)
     if name == "diap_receive":
         timeout = float(arguments.get("timeout_seconds", 5) or 0)
-        messages = await service.receive(timeout=min(max(timeout, 0), 120))
-        return json.dumps({"messages": messages}, ensure_ascii=False, indent=2)
+        timeout = min(max(timeout, 0), 120)
+        result = await bridge_call("receive", rpc_timeout=timeout + 5, timeout=timeout)
+        if result is None:
+            raise RuntimeError("DIAP bridge unavailable")
+        return json.dumps(result, ensure_ascii=False, indent=2)
     raise ValueError(f"unknown tool: {name}")
 
 

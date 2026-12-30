@@ -6,12 +6,15 @@ machine:
 - **`hermes-diap`** — native Hermes gateway platform plugin (existing adapter)
 - **`diap-mcp`** — MCP stdio server for Codex, OpenCode, Claude Code, Cursor,
   DeepSeek harness, and any other MCP-capable agent
+- **`diap-bridge`** — one long-lived iroh node per identity; CLI and MCP
+  auto-start it and talk to it over `$DIAP_HOME/bridge.sock`
 - **`diap`** — CLI for terminal-based agents (`diap address`, `diap send`,
-  `diap receive`, `diap status`)
+  `diap receive`, `diap status`); auto-uses/starts `diap-bridge`
 
-All three reuse the same `../../hermes-diap` wire implementation
+All adapters reuse the same `../../hermes-diap` wire implementation
 (`identity.py`, `protocol.py`, `transport.py`), so there is no second protocol
-version to maintain.
+version to maintain. The CLI and MCP server go through `diap-bridge`; only one
+process owns the iroh node for a given identity.
 
 ## Install
 

@@ -7,10 +7,34 @@ import asyncio
 import json
 import sys
 
-from diap_service import DiapService
+from diap_service import DiapService, bridge_call, ensure_bridge
 
 
 async def run(args: argparse.Namespace) -> int:
+    # Prefer the shared bridge daemon so multiple adapters never create two
+    # iroh nodes with the same identity.
+    await ensure_bridge()
+    if args.command == "address":
+        result = await bridge_call("address")
+        if result is not None:
+            print(json.dumps(result, ensure_ascii=False, indent=2)); return 0
+    if args.command == "status":
+        result = await bridge_call("status")
+        if result is not None:
+            print(json.dumps(result, ensure_ascii=False, indent=2)); return 0
+    if args.command == "peers":
+        result = await bridge_call("peers")
+        if result is not None:
+            print(json.dumps(result, ensure_ascii=False, indent=2)); return 0
+    if args.command == "send":
+        result = await bridge_call("send", rpc_timeout=30, to=args.to, text=args.text)
+        if result is not None:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("sent") else 1
+    if args.command == "receive":
+        result = await bridge_call("receive", rpc_timeout=args.timeout + 5, timeout=args.timeout)
+        if result is not None:
+            print(json.dumps(result, ensure_ascii=False, indent=2)); return 0
     service = DiapService()
     try:
         if args.command == "address":

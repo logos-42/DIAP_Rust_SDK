@@ -6,8 +6,11 @@ transport) so there is one wire implementation for every agent adapter.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import subprocess
 import sys
+import time
 import types
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,6 +61,64 @@ class DiapConfig:
             transport=(os.environ.get("DIAP_TRANSPORT") or "auto").lower(),
             relay=os.environ.get("DIAP_RELAY") or "https://euw1-1.relay.iroh.network.",
         )
+
+
+def bridge_socket_path() -> str:
+    explicit = os.environ.get("DIAP_BRIDGE_SOCKET")
+    if explicit:
+        return explicit
+    home = os.environ.get("DIAP_HOME") or str(Path.home() / ".diap-agent")
+    return str(Path(home) / "bridge.sock")
+
+
+async def bridge_call(command: str, rpc_timeout: float = 30.0, **kwargs: Any) -> dict[str, Any] | None:
+    """Call the local bridge daemon; return None when no bridge is running."""
+    path = bridge_socket_path()
+    if not os.path.exists(path):
+        return None
+    try:
+        reader, writer = await asyncio.open_unix_connection(path)
+        writer.write((json.dumps({"cmd": command, **kwargs}, ensure_ascii=False) + "\n").encode("utf-8"))
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=rpc_timeout)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        if not line:
+            return None
+        payload = json.loads(line.decode("utf-8"))
+        if not payload.get("ok"):
+            raise RuntimeError(str(payload.get("error") or "bridge error"))
+        return payload.get("result") or {}
+    except Exception:
+        return None
+
+
+async def ensure_bridge(timeout: float = 15.0) -> str | None:
+    """Start the bridge daemon if needed and return its socket path."""
+    path = bridge_socket_path()
+    if os.path.exists(path):
+        return path
+    script = Path(__file__).with_name("diap_bridge.py")
+    try:
+        subprocess.Popen(
+            [sys.executable, str(script)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=os.environ.copy(),
+        )
+    except Exception:
+        return None
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            return path
+        await asyncio.sleep(0.2)
+    return None
 
 
 class DiapService:

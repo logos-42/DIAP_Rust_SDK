@@ -36,7 +36,7 @@ fi
 
 say "Installing DIAP core to $DEST"
 mkdir -p "$DEST/hermes_diap" "$BIN"
-cp "$SRC/diap_service.py" "$SRC/diap_mcp.py" "$SRC/diap_cli.py" "$DEST/"
+cp "$SRC/diap_service.py" "$SRC/diap_mcp.py" "$SRC/diap_cli.py" "$SRC/diap_bridge.py" "$DEST/"
 cp "$SRC/../hermes-diap/"*.py "$DEST/hermes_diap/"
 
 if [ ! -x "$DEST/venv/bin/python" ]; then
@@ -57,7 +57,11 @@ cat > "$BIN/diap" <<EOF
 #!/bin/sh
 exec "$DEST/venv/bin/python" "$DEST/diap_cli.py" "\$@"
 EOF
-chmod +x "$BIN/diap-mcp" "$BIN/diap"
+cat > "$BIN/diap-bridge" <<EOF
+#!/bin/sh
+exec "$DEST/venv/bin/python" "$DEST/diap_bridge.py" "\$@"
+EOF
+chmod +x "$BIN/diap-mcp" "$BIN/diap" "$BIN/diap-bridge"
 
 if command -v hermes >/dev/null 2>&1; then
     say "Hermes detected; installing/updating hermes-diap plugin"
