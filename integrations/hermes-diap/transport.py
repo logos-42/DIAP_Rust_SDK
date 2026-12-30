@@ -351,11 +351,20 @@ class IrohGossipTransport(BaseTransport):
     def _receive_raw(self, raw: bytes) -> None:
         if not self._running:
             return
+        debug_frames = os.environ.get("DIAP_DEBUG_FRAMES") == "1"
         try:
             envelope = Envelope.decode(raw)
         except ValueError as exc:
-            logger.debug("DIAP gossip frame ignored: %s", exc)
+            if debug_frames:
+                logger.info("DIAP gossip frame undecodable: %s", exc)
+            else:
+                logger.debug("DIAP gossip frame ignored: %s", exc)
             return
+        if debug_frames:
+            logger.info(
+                "DIAP gossip frame in: from=%s to=%s type=%s self=%s",
+                envelope.from_node[:12], (envelope.to_node or "-")[:12], envelope.msg_type, envelope.from_node == self._node_id,
+            )
         if envelope.from_node == self._node_id:
             return
         if envelope.to_node and envelope.to_node != self._node_id:
