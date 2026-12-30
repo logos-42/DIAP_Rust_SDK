@@ -359,11 +359,17 @@ class IrohGossipTransport(BaseTransport):
             lock = self._peer_registration_lock = asyncio.Lock()
         async with lock:
             await self._net.add_node_addr(node_addr)
+            known = peer.node_id in self._peers
             self._peers[peer.node_id] = peer
-            try:
-                await self._resubscribe()
-            except Exception as exc:  # noqa: BLE001 - keep the registered address for later gossip
-                logger.warning("DIAP gossip resubscribe after adding peer %s failed: %s", peer.node_id[:12], _describe_error(exc))
+            if not known:
+                # Only a first-time peer needs a fresh subscription. Re-subscribing for a
+                # peer we already know cancels the live sender and drops the neighbour state
+                # (same failure mode as the old keepalive resubscribe), which silently
+                # breaks outbound delivery.
+                try:
+                    await self._resubscribe()
+                except Exception as exc:  # noqa: BLE001 - keep the registered address for later gossip
+                    logger.warning("DIAP gossip resubscribe after adding peer %s failed: %s", peer.node_id[:12], _describe_error(exc))
         return True
 
     async def send(self, to_node: str, payload: bytes, message_type: str = HERMES_MESSAGE_TYPE) -> bool:
