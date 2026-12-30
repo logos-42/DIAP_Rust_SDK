@@ -131,6 +131,7 @@ class DiapService:
         self.inbox: list[dict[str, Any]] = []
         self._event = asyncio.Event()
         self._started = False
+        self._started_at = 0.0
 
     async def start(self) -> None:
         if self._started:
@@ -150,6 +151,7 @@ class DiapService:
             except Exception:
                 pass
         self._started = True
+        self._started_at = time.monotonic()
 
     def _on_message(self, envelope: Any) -> None:
         if not self.transport or envelope.from_node == self.transport.node_id:
@@ -203,6 +205,11 @@ class DiapService:
         peer = self.resolve_peer(to)
         node = protocol.parse_peer_address(peer).node_id
         await self.transport.connect_peer(peer)
+        # A freshly started gossip node needs a few seconds for the neighbour handshake over
+        # the relay before a broadcast has anyone to reach (same race as standalone_send).
+        wait = 4.0 - (time.monotonic() - self._started_at)
+        if wait > 0:
+            await asyncio.sleep(wait)
         message = protocol.ChatMessage(
             text=text,
             message_id=protocol.new_message_id(),
