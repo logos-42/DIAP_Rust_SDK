@@ -317,9 +317,12 @@ class IrohGossipTransport(BaseTransport):
             if not self._running:
                 return
             try:
+                # Only re-read the peers file. Do NOT re-subscribe here: cancelling and
+                # re-creating the gossip sender every tick drops the neighbour state that
+                # inbound frames depend on (verified on 2026-12-30: keepalive on -> no
+                # inbound frames from any peer; keepalive off -> inbound fine).
                 await self._sync_peer_file()
-                await self._resubscribe()
-                logger.debug("DIAP gossip keepalive: resubscribed (%d peer(s))", len(self._peers))
+                logger.debug("DIAP gossip keepalive: peers synced (%d peer(s))", len(self._peers))
             except Exception as exc:  # noqa: BLE001 - keepalive must never kill the transport
                 logger.warning("DIAP gossip keepalive failed: %s", _describe_error(exc))
 

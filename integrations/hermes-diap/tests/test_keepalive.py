@@ -62,7 +62,9 @@ class KeepaliveTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(tr._keepalive_loop(), timeout=0.5)
         self.assertEqual(calls, {"sync": 0, "resub": 0})
 
-    async def test_positive_interval_syncs_and_resubscribes(self):
+    async def test_positive_interval_syncs_peers_file_only(self):
+        # Re-subscribing on every tick dropped inbound neighbour state (keepalive on ->
+        # no inbound frames); the tick must only re-read the peers file.
         os.environ["DIAP_KEEPALIVE_SECONDS"] = "0.01"
         tr, calls = self._transport()
         task = asyncio.create_task(tr._keepalive_loop())
@@ -71,7 +73,7 @@ class KeepaliveTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertGreaterEqual(calls["sync"], 1)
-        self.assertGreaterEqual(calls["resub"], 1)
+        self.assertEqual(calls["resub"], 0, "keepalive must not resubscribe")
 
     async def test_invalid_value_falls_back_to_60s(self):
         os.environ["DIAP_KEEPALIVE_SECONDS"] = "not-a-number"
