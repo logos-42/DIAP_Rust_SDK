@@ -67,6 +67,7 @@ Python 侧（供适配层直接 import）：
 - `DIAP_PEERS_FILE`：可选文件，默认 `$HERMES_HOME/diap_peers.txt`；一行一个 peer，`#` 开头为注释。
   keepalive 时重读，未登记过的 node 会 `connect_peer` 加入，**新增 bridge/节点无需重启 gateway**（`a3faede`）。
 - keepalive 周期由 `DIAP_KEEPALIVE_SECONDS` 控制（默认 60，0 关闭），同时做 gossip 定时重订阅。
+- 新 node 首次广播前的 warmup 由 `DIAP_WARMUP_SECONDS` 控制（默认 4s，0 关闭），避免邻居握手未完成时广播丢失。
 - 出站前若目标在 `DIAP_PEERS` 中，先 `connect_peer` 重新登记节点/邻居再广播（`25ae759`），
   避免 bridge 重启后 gateway 本地 broadcast 成功但邻居丢失。
 - peer 的 relay 以对方 `diap address` 的 `peer_addr` 为准（relay 可能是 euw1/use1/aps1，写死旧值会连不上）；

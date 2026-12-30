@@ -40,6 +40,15 @@ def _load_core():
 identity_mod, protocol, transport_mod = _load_core()
 
 
+def warmup_seconds() -> float:
+    """Seconds a fresh node waits before its first broadcast (DIAP_WARMUP_SECONDS)."""
+    try:
+        return max(0.0, float(os.environ.get("DIAP_WARMUP_SECONDS", "4") or 4))
+    except ValueError:
+        return 4.0
+
+
+
 @dataclass
 class DiapConfig:
     identity_file: str
@@ -207,7 +216,7 @@ class DiapService:
         await self.transport.connect_peer(peer)
         # A freshly started gossip node needs a few seconds for the neighbour handshake over
         # the relay before a broadcast has anyone to reach (same race as standalone_send).
-        wait = 4.0 - (time.monotonic() - self._started_at)
+        wait = warmup_seconds() - (time.monotonic() - self._started_at)
         if wait > 0:
             await asyncio.sleep(wait)
         message = protocol.ChatMessage(
