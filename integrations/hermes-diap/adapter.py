@@ -160,6 +160,32 @@ def create_adapter(services: object | None, settings: PlatformSettings | None) -
     return DiapPlatformAdapter(config_from_sources(services, settings))
 
 
+async def standalone_send(services: object | None, outbound: Outbound, settings: PlatformSettings | None = None):
+    """Out-of-process delivery (``hermes send`` / cron): bring up a short-lived
+    iroh transport with the configured identity, gossip one message to the
+    peer node ID, then shut it down."""
+    from hermes_sdk.platform import Receipt
+
+    adapter = create_adapter(services, settings)
+
+    async def _noop_dispatch(_inbound: object) -> None:
+        return None
+
+    async def _noop_failure(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    ok = await adapter.connect(_noop_dispatch, report_failure=_noop_failure)
+    if not ok:
+        return Receipt(False, error="DIAP standalone send: could not start transport", never_sent=True)
+    try:
+        return await adapter.send(outbound)
+    finally:
+        try:
+            await adapter.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class DiapPlatformAdapter:
     """One Hermes gateway connection to the DIAP network.
 

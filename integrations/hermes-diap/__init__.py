@@ -15,6 +15,7 @@ from .adapter import (
     is_available,
     is_configured,
     seed_from_env,
+    standalone_send,
 )
 
 plugin = Plugin()
@@ -36,12 +37,17 @@ def _create(services: Services, settings: PlatformSettings) -> DiapPlatformAdapt
     return create_adapter(services, settings)
 
 
+async def _standalone_send(services: Services, outbound, settings: PlatformSettings):
+    return await standalone_send(services, outbound, settings)
+
+
 plugin.platform(
     Platform(
         name="diap",
         label="DIAP",
         available=_available,
         create=_create,
+        standalone_send=_standalone_send,
         configured=_configured,
         seed=_seed,
         home_channel_env="DIAP_HOME_CHANNEL",
