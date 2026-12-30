@@ -88,21 +88,22 @@ class PeersFileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [SPEC_B], "valid peer registered once, bad lines skipped")
         self.assertIn(NODE_B, tr._peers)
 
-        # A second pass is a no-op while the file is unchanged.
+        # A second pass re-registers the known peer (add_node_addr only; the
+        # real connect_peer does not resubscribe a known peer).
         await tr._sync_peer_file()
-        self.assertEqual(calls, [SPEC_B])
+        self.assertEqual(calls, [SPEC_B, SPEC_B])
 
-        # Appending a new peer registers only that one.
+        # Appending a new peer registers it; the known peer is re-registered.
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(SPEC_C + "\n")
         await tr._sync_peer_file()
-        self.assertEqual(calls, [SPEC_B, SPEC_C])
+        self.assertEqual(calls, [SPEC_B, SPEC_B, SPEC_B, SPEC_C])
         self.assertIn(NODE_C, tr._peers)
 
         # A missing file is not an error (peers may come from DIAP_PEERS only).
         self.path.unlink()
         await tr._sync_peer_file()
-        self.assertEqual(calls, [SPEC_B, SPEC_C])
+        self.assertEqual(calls, [SPEC_B, SPEC_B, SPEC_B, SPEC_C])
 
     async def test_keepalive_loop_picks_up_a_new_peer(self):
         self.path.write_text(SPEC_B + "\n", encoding="utf-8")
@@ -117,14 +118,14 @@ class PeersFileTests(unittest.IsolatedAsyncioTestCase):
             deadline = asyncio.get_running_loop().time() + 2.0
             while str(SPEC_B) not in calls and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.01)
-            self.assertEqual(calls, [SPEC_B])
+            self.assertIn(SPEC_B, calls)
 
             # New peer appended by the operator is picked up on a later tick.
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(SPEC_C + "\n")
             while str(SPEC_C) not in calls and asyncio.get_running_loop().time() < deadline + 2.0:
                 await asyncio.sleep(0.01)
-            self.assertEqual(calls, [SPEC_B, SPEC_C])
+            self.assertIn(SPEC_C, calls)
         finally:
             tr._running = False
             await asyncio.wait_for(task, timeout=2.0)

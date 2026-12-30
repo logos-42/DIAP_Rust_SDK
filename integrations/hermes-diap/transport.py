@@ -292,6 +292,7 @@ class IrohGossipTransport(BaseTransport):
         except OSError as exc:
             logger.warning("DIAP cannot read peers file %s: %s", path, exc)
             return
+        seen_this_pass: set[str] = set()
         for raw in lines:
             spec = raw.strip()
             if not spec or spec.startswith("#"):
@@ -301,9 +302,15 @@ class IrohGossipTransport(BaseTransport):
             except ValueError as exc:
                 logger.warning("DIAP peers file ignored %r: %s", spec, exc)
                 continue
+            if peer.node_id in seen_this_pass:
+                continue
+            seen_this_pass.add(peer.node_id)
             if peer.node_id not in self._peers:
                 logger.info("DIAP peers file adding peer %s", peer.node_id[:12])
-                await self.connect_peer(spec)
+            # Re-register known peers on every tick too. For a known peer
+            # connect_peer only updates add_node_addr (no resubscribe), which
+            # lets a bridge that started after the gateway be dialled later.
+            await self.connect_peer(spec)
 
     async def _keepalive_loop(self) -> None:
         try:
