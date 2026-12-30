@@ -276,3 +276,32 @@ def decode_chat_message(payload: bytes, *, fallback_message_id: str | None = Non
         user_name=_optional_str(doc, "user_name"),
         from_did=_optional_str(doc, "from_did"),
     )
+
+
+def encode_ack(message_id: str, reply_to: str) -> bytes:
+    """Encode an ack frame (spec §3, ``kind:"ack"`` v1)."""
+    doc = {
+        "v": PAYLOAD_VERSION,
+        "kind": "ack",
+        "message_id": message_id,
+        "reply_to": reply_to,
+    }
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def decode_ack(payload: bytes) -> str | None:
+    """Return ``reply_to`` when ``payload`` is an ack frame, else ``None``.
+
+    ``decode_chat_message`` already returns ``None`` for non-message kinds; this
+    helper is how the receiver/sender side recognises the ack itself.
+    """
+    try:
+        doc = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict) or doc.get("kind") != "ack":
+        return None
+    reply_to = doc.get("reply_to")
+    if not isinstance(reply_to, str) or not reply_to:
+        return None
+    return reply_to

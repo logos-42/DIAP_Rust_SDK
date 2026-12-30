@@ -147,14 +147,22 @@ class LoopbackAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(inbound.chat_name, "Peer B")
             self.assertEqual(inbound.user_name, "Bob")
 
+            # Hermes acks the inbound message (spec §3) before replying.
+            acks = [env for env in peer_envelopes if protocol.decode_ack(env.payload) is not None]
+            self.assertEqual(len(acks), 1)
+            self.assertEqual(protocol.decode_ack(acks[0].payload), "peer-1")
+            self.assertEqual((acks[0].from_node, acks[0].to_node), (NODE_A, NODE_B))
+
             # Hermes -> Peer
+            chat_envelopes = [env for env in peer_envelopes if protocol.decode_ack(env.payload) is None]
             receipt = await hermes.send(
                 Outbound(chat_id=f"diap:{NODE_B}", text="hi back", reply_to="peer-1", thread_id="thread-7")
             )
             self.assertTrue(receipt.success, receipt)
             self.assertTrue(receipt.message_id and receipt.message_id.startswith("hermes-"))
-            self.assertEqual(len(peer_envelopes), 1)
-            envelope = peer_envelopes[0]
+            chat_envelopes = [env for env in peer_envelopes if protocol.decode_ack(env.payload) is None]
+            self.assertEqual(len(chat_envelopes), 1)
+            envelope = chat_envelopes[0]
             self.assertEqual(envelope.from_node, NODE_A)
             self.assertEqual(envelope.to_node, NODE_B)
             self.assertEqual(envelope.msg_type, protocol.HERMES_MESSAGE_TYPE)

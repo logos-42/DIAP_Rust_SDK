@@ -23,7 +23,9 @@ from .protocol import (
     HERMES_MESSAGE_TYPE,
     ChatMessage,
     Envelope,
+    decode_ack,
     decode_chat_message,
+    encode_ack,
     new_message_id,
     normalize_node_id,
     parse_peer_address,
@@ -170,6 +172,19 @@ def _send_socket_path() -> str:
     )
 
 
+def _ack_wait_budget() -> float:
+    """Total seconds a reliable send may spend waiting for acks (spec §3)."""
+    try:
+        timeout = float(os.environ.get("DIAP_ACK_TIMEOUT_SECONDS", "30") or 30)
+    except ValueError:
+        timeout = 30.0
+    try:
+        retries = int(os.environ.get("DIAP_ACK_RETRIES", "3") or 3)
+    except ValueError:
+        retries = 3
+    return max(0.0, timeout) * (1 + max(0, retries))
+
+
 async def _send_via_live_socket(outbound: Outbound) -> Receipt | None:
     """Ask the running gateway's live DIAP adapter to send over its existing node.
 
@@ -189,7 +204,7 @@ async def _send_via_live_socket(outbound: Outbound) -> Receipt | None:
         }
         writer.write((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
         await writer.drain()
-        line = await asyncio.wait_for(reader.readline(), timeout=20)
+        line = await asyncio.wait_for(reader.readline(), timeout=20 + _ack_wait_budget())
         writer.close()
         try:
             await writer.wait_closed()
@@ -231,7 +246,7 @@ async def standalone_send(services: object | None, outbound: Outbound, settings:
     if not ok:
         return Receipt(False, error="DIAP standalone send: could not start transport", never_sent=True)
     try:
-        return await adapter.send(outbound)
+        return await adapter.send(outbound, reliable=True)
     finally:
         try:
             await adapter.disconnect()
@@ -259,6 +274,8 @@ class DiapPlatformAdapter:
         self._send_server: asyncio.AbstractServer | None = None
         self._send_socket: str | None = None
         self._seen_message_ids: set[str] = set()
+        # (peer node_id, message_id) -> event set when that peer acks our message.
+        self._pending_acks: dict[tuple[str, str], asyncio.Event] = {}
 
     @property
     def node_id(self) -> str:
@@ -402,7 +419,7 @@ class DiapPlatformAdapter:
                 text=str(data.get("text", "")),
                 thread_id=data.get("thread_id"),
             )
-            receipt = await self.send(outbound)
+            receipt = await self.send(outbound, reliable=True)
             response = {
                 "success": bool(receipt.success),
                 "message_id": receipt.message_id,
@@ -431,6 +448,13 @@ class DiapPlatformAdapter:
             return
         if not sender or sender == self.node_id:
             return
+        # Ack frames never reach the chat layer: they only resolve a pending send.
+        acked_id = decode_ack(envelope.payload)
+        if acked_id is not None:
+            event = self._pending_acks.get((sender, acked_id))
+            if event is not None and not event.is_set():
+                event.set()
+            return
         try:
             message = decode_chat_message(envelope.payload, fallback_message_id=new_message_id())
         except ValueError as exc:
@@ -438,6 +462,9 @@ class DiapPlatformAdapter:
             return
         if message is None:
             return
+        # Ack every decodable message, including duplicates: the previous ack may
+        # have been lost, and the sender retries with the same message_id.
+        await self._send_ack(sender, message.message_id)
         if message.message_id in self._seen_message_ids:
             return
         if len(self._seen_message_ids) > 1000:
@@ -464,7 +491,42 @@ class DiapPlatformAdapter:
             if self._connected:
                 logger.warning("DIAP inbound dispatch failed: %s", exc)
 
-    async def send(self, message: Outbound) -> Receipt:
+    async def _send_ack(self, peer: str, reply_to: str) -> None:
+        """Best-effort ack for one received message; never raises."""
+        if self._transport is None:
+            return
+        try:
+            payload = encode_ack(new_message_id(), reply_to)
+            await self._transport.send(peer, payload, HERMES_MESSAGE_TYPE)
+        except Exception as exc:  # noqa: BLE001 - ack is best effort
+            logger.debug("DIAP ack to %s failed: %s", peer[:12], exc)
+
+    async def _await_ack(self, peer: str, message_id: str, timeout: float) -> bool:
+        event = asyncio.Event()
+        key = (peer, message_id)
+        self._pending_acks[key] = event
+        try:
+            await asyncio.wait_for(event.wait(), timeout=max(0.0, timeout))
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            if self._pending_acks.get(key) is event:
+                self._pending_acks.pop(key, None)
+
+    def _ack_policy(self) -> tuple[float, int]:
+        """(timeout seconds, rescans after the first send) from env, spec §3."""
+        try:
+            timeout = float(os.environ.get("DIAP_ACK_TIMEOUT_SECONDS", "30") or 30)
+        except ValueError:
+            timeout = 30.0
+        try:
+            retries = int(os.environ.get("DIAP_ACK_RETRIES", "3") or 3)
+        except ValueError:
+            retries = 3
+        return max(0.0, timeout), max(0, retries)
+
+    async def send(self, message: Outbound, *, reliable: bool = False) -> Receipt:
         if not self._connected or self._transport is None:
             return Receipt(False, error="DIAP platform is not connected", never_sent=True)
         if message.payload is not None:
@@ -500,19 +562,40 @@ class DiapPlatformAdapter:
             from_did=self._did,
         ).encode()
         try:
-            sent = await self._transport.send(peer, payload, HERMES_MESSAGE_TYPE)
-            try:
-                repeat = float(os.environ.get("DIAP_SEND_REPEAT_SECONDS", "0") or 0)
-            except ValueError:
-                repeat = 0.0
-            if sent and repeat > 0:
-                await asyncio.sleep(repeat)
-                await self._transport.send(peer, payload, HERMES_MESSAGE_TYPE)
+            repeat = float(os.environ.get("DIAP_SEND_REPEAT_SECONDS", "0") or 0)
+        except ValueError:
+            repeat = 0.0
+        timeout, retries = self._ack_policy() if reliable else (0.0, 0)
+        attempts = 1 + retries if reliable else 1
+        sent = False
+        acked = False
+        try:
+            for attempt in range(attempts):
+                sent = await self._transport.send(peer, payload, HERMES_MESSAGE_TYPE)
+                if sent and repeat > 0:
+                    await asyncio.sleep(repeat)
+                    await self._transport.send(peer, payload, HERMES_MESSAGE_TYPE)
+                if not sent:
+                    continue  # retry the same message_id on the next attempt
+                if not reliable:
+                    break
+                if await self._await_ack(peer, message_id, timeout):
+                    acked = True
+                    break
         except Exception as exc:  # noqa: BLE001
             logger.warning("DIAP send to %s failed: %s", peer[:12], exc)
             sent = False
         if not sent:
             return Receipt(False, error="DIAP transport could not send the message", never_sent=True)
+        if reliable and not acked:
+            # Spec §3: an older peer never acks. Timeout falls back to a normal
+            # send instead of failing; the caller only sees success.
+            logger.warning(
+                "DIAP message %s to %s not acknowledged after %d attempt(s); peer may be an older client",
+                message_id,
+                peer[:12],
+                attempts,
+            )
         return Receipt(True, message_id=message_id)
 
     async def get_chat_info(self, chat_id: str) -> ChatInfo:
