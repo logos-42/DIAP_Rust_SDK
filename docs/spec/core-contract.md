@@ -112,7 +112,7 @@ Python 侧（供适配层直接 import）：
 - [x] bridge `send` 支持 `chat_id`/`thread_id` 透传（bridge/CLI/MCP 均已支持，`chat_id` 校验为 64 位 node ID，接受 `diap:` 前缀）。
 - [x] bridge 首条消息等待 gossip 邻居就绪（`5c7b872`，冷启动 4 s warmup）。
 - [x] Gateway 动态 peer：`DIAP_PEERS_FILE`（默认 `$HERMES_HOME/diap_peers.txt`）在 keepalive 时重读并 `connect_peer`，新增 bridge 无需重启 gateway。
-- [ ] ack/重发（见 §3，格式已定 v1）与 `message_id` 去重——Hermes 适配层一半待 bolloon。
+- [x] ack/重发（见 §3，格式已定 v1）与 `message_id` 去重——Hermes 适配层一半：收方每条可解码消息回 ack（重复也回、不派发）、发方 `send(reliable=True)` 等 ack + 同 `message_id` 重发 `DIAP_ACK_RETRIES` 次、超时按旧客户端成功返回（`DIAP_ACK_TIMEOUT_SECONDS` 默认 30）。
 - [x] `install.sh --check-update`（对比本地 `$DIAP_HOME/VERSION` 与远端 `REF` head 短 sha；安装时写 VERSION，跑在 checkout 里取 `git rev-parse --short HEAD`）。
-- [ ] 打 tag（单点版本约定的 tag 尚未创建）。
+- [x] 打 tag `v0.3.0`（annotated，指在含 ack 的 commit 上）；版本单一来源 = 仓库根 `VERSION` 文件（一行 `0.3.0`）。
 - [x] bridge 被两个进程同时拉起时的互斥（`bridge.sock.lock` + `flock LOCK_EX|LOCK_NB`，第二个进程直接退出 1）。
