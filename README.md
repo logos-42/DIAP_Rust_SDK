@@ -113,6 +113,50 @@ let numbers = extract_phone_numbers("联系 13800138000", Some("CN"));
 > 隐私提示：手机号会公开写入 DID 文档（网络上可见）。如需隐私，请不要把原始号码
 > 放入公开文档，而应在应用层用加密/代理方式处理。
 
+### 手机号账号：索引、OTP 登录与签名挑战登录
+
+`phone_index` 提供可插拔的「手机号 → DID」索引（`PhoneIndex` trait，内置 `MemoryPhoneIndex`
+与原子落盘的 `FilePhoneIndex`），手机号经 E.164 规范化后唯一，映射到 DID、CID 与 Ed25519 公钥
+（不保存私钥）。`phone_auth` 在此基础上提供两条登录路径：
+
+```rust
+use std::sync::Arc;
+use diap_rs_sdk::phone_auth::{
+    MemoryOtpSender, OtpPurpose, PhoneAccountManager, PhoneAccountConfig,
+    sign_login_challenge,
+};
+use diap_rs_sdk::phone_index::{FilePhoneIndex, PhoneIndex};
+
+// 1. 索引存储（生产可换用实现 PhoneIndex 的数据库后端）
+let index = Arc::new(FilePhoneIndex::open("phone_index.json")?);
+// 2. OTP 下发（生产需实现 OtpSender 接入短信网关；MemoryOtpSender 仅供测试）
+let sender = Arc::new(MemoryOtpSender::new());
+let manager = PhoneAccountManager::new(
+    index.clone(), sender.clone(), Some(identity_manager),
+    PhoneAccountConfig::default(),
+);
+
+// A：OTP 注册 → 发布带 phone 服务的 DID 文档并写入索引
+let req = manager.request_otp("13800138000", Some("CN"), OtpPurpose::Register)?;
+let code = sender.take_code(&req.phone_e164).unwrap(); // 仅测试读取
+let registered = manager.register_with_otp(
+    &agent_info, &keypair, &peer_id, "13800138000", Some("CN"), &code,
+).await?;
+
+// A：OTP 登录 / 密钥恢复换绑（换绑只恢复手机号→当前 DID 映射，不解密旧私钥）
+// manager.login_with_otp("13800138000", Some("CN"), &code)?;
+// manager.recover_with_otp(&agent_info, &new_keypair, &peer_id, "13800138000", Some("CN"), &code).await?;
+
+// B：签名挑战登录（一次性挑战，Ed25519 验签证明 DID 私钥归属）
+let challenge = manager.issue_login_challenge("13800138000", Some("CN"))?;
+let signature = sign_login_challenge(&challenge, &keypair)?;
+let session = manager.verify_login_challenge(&challenge.challenge_id, &signature, &keypair.public_key)?;
+```
+
+安全边界：验证码有 TTL、重发冷却与最大尝试次数，采用常量时间比较并一次性消费；
+签名挑战一次性消费且校验当前索引绑定（换绑后旧挑战/旧密钥失效）。
+`MemoryOtpSender` 仅用于测试，生产环境必须实现真实短信网关并妥善保护手机号索引文件（0600）。
+
 ### 运行示例
 
 ```bash
@@ -124,6 +168,9 @@ cargo run --example complete_auth_demo
 
 # 手机号识别演示（无需网络）
 cargo run --example phone_recognition_demo
+
+# 手机号账号：索引 + OTP + 签名挑战登录演示（无需网络）
+cargo run --example phone_account_demo
 
 # IPFS双向验证演示
 cargo run --example ipfs_bidirectional_verification_demo

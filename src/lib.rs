@@ -37,6 +37,12 @@ pub mod identity_manager;
 /// 手机号识别与身份绑定
 pub mod phone;
 
+/// 手机号 → DID 索引存储（内存与文件后端）
+pub mod phone_index;
+
+/// 手机号账号登录（OTP 注册/登录/恢复 + 签名挑战）
+pub mod phone_auth;
+
 // Nonce管理器（防重放攻击）
 pub mod nonce_manager;
 
@@ -210,6 +216,32 @@ pub use identity_manager::{
     ServiceInfo,
     IdentityRegistration,
     IdentityVerification,
+};
+
+// 手机号索引
+pub use phone_index::{
+    PhoneIndex,
+    PhoneBinding,
+    PhoneIndexError,
+    MemoryPhoneIndex,
+    FilePhoneIndex,
+};
+
+// 手机号账号登录
+pub use phone_auth::{
+    PhoneAccountManager,
+    PhoneAccountConfig,
+    PhoneAccountRegistration,
+    PhoneAuthError,
+    OtpSender,
+    OtpPurpose,
+    OtpRequest,
+    MemoryOtpSender,
+    LoginChallenge,
+    LoginMethod,
+    LoginSession,
+    sign_login_challenge,
+    challenge_signing_bytes,
 };
 
 // 配置管理
