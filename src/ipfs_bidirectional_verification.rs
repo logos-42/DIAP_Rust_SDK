@@ -450,8 +450,9 @@ impl IpfsBidirectionalVerificationManager {
                 }
                 Err(e) => {
                     log::error!("❌ 批量验证失败 {} ↔ {}: {}", initiator_id, responder_id, e);
-                    // 错误信息只格式化一次，复用 Arc 字符串，避免 3 次 to_string 分配
-                    let err_msg = std::sync::Arc::new(e.to_string());
+                    // 三处错误字段都需要独立 String：直接格式化一次 + 两次 clone，
+                    // 比包一层 Arc 少一次 Arc 控制块分配与原子引用计数操作
+                    let err_msg = e.to_string();
                     let now = self.get_current_timestamp();
                     results.push(BidirectionalVerificationResult {
                         success: false,
@@ -463,7 +464,7 @@ impl IpfsBidirectionalVerificationManager {
                             proof: None,
                             timestamp: now,
                             processing_time_ms: 0,
-                            error_message: Some(err_msg.to_string()),
+                            error_message: Some(err_msg.clone()),
                         },
                         responder_result: VerificationResult {
                             agent_id: responder_id,
@@ -471,11 +472,11 @@ impl IpfsBidirectionalVerificationManager {
                             proof: None,
                             timestamp: now,
                             processing_time_ms: 0,
-                            error_message: Some(err_msg.to_string()),
+                            error_message: Some(err_msg.clone()),
                         },
                         verification_timestamp: now,
                         total_verification_time_ms: 0,
-                        error_message: Some((*err_msg).clone()),
+                        error_message: Some(err_msg),
                     });
                 }
             }

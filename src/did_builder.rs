@@ -10,6 +10,21 @@ use libp2p::PeerId;
 use ed25519_dalek::SigningKey;
 use base64::{Engine as _, engine::general_purpose};
 
+/// 将 serde_json 的流式输出直接喂给哈希器的 Write 适配器。
+/// 用于「只为计算哈希而序列化」的场景，省去整份 JSON String 的堆分配与拷贝。
+pub(crate) struct DigestWriter<D>(pub(crate) D);
+
+impl<D: sha2::digest::Update> std::io::Write for DigestWriter<D> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// DID文档（简化版，使用did:key）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DIDDocument {
@@ -251,8 +266,9 @@ impl DIDBuilder {
         };
         
         // 添加加密的PeerID服务（隐私保护 - AES-256-GCM）
-        let mut services = self.services.clone();
-        let libp2p_service = Service {
+        // 预分配并按顺序 push，避免 insert(0) 对后续所有 Service 做 O(n) 元素搬移
+        let mut services = Vec::with_capacity(self.services.len() + 1);
+        services.push(Service {
             id: "#libp2p".to_string(),
             service_type: "LibP2PNode".to_string(),
             service_endpoint: serde_json::json!({
@@ -263,8 +279,8 @@ impl DIDBuilder {
             }),
             pubsub_topics: None,
             network_addresses: None,
-        };
-        services.insert(0, libp2p_service);
+        });
+        services.extend(self.services.iter().cloned());
         
         Ok(DIDDocument {
             context: vec![
@@ -295,11 +311,11 @@ impl DIDBuilder {
             public_key_multibase: format!("z{}", bs58::encode(&keypair.public_key).into_string()),
         };
         
-        // 构建服务列表
-        let mut services = self.services.clone();
-        
+        // 构建服务列表（预分配 + push，避免 insert(0) 的 O(n) 搬移）
+        let mut services = Vec::with_capacity(self.services.len() + 1);
+
         // 添加libp2p服务（包含PubSub信息）
-        let libp2p_service = Service {
+        services.push(Service {
             id: format!("{}#libp2p", keypair.did),
             service_type: "libp2p".to_string(),
             service_endpoint: serde_json::json!({
@@ -312,8 +328,8 @@ impl DIDBuilder {
             }),
             pubsub_topics: Some(pubsub_topics),
             network_addresses: Some(network_addresses),
-        };
-        services.insert(0, libp2p_service);
+        });
+        services.extend(self.services.iter().cloned());
         
         Ok(DIDDocument {
             context: vec![
@@ -371,12 +387,10 @@ pub fn verify_did_document_integrity(
     
     log::info!("验证DID文档完整性与CID绑定（支持多种哈希算法）");
     
-    // 1. 序列化DID文档（使用确定性序列化）
-    let json = serde_json::to_string(did_doc)
-        .context("序列化DID文档失败")?;
-    
-    log::debug!("  DID文档大小: {} 字节", json.len());
-    
+    // 1. 不再分配完整 JSON 字符串：通过 DigestWriter 将序列化字节直接喂给哈希器，
+    //    serde_json::to_writer 与 to_string 输出字节一致，哈希结果完全相同。
+    log::debug!("  使用流式序列化计算DID文档哈希");
+
     // 2. 解析CID
     let cid = Cid::from_str(expected_cid)
         .context("解析CID失败")?;
@@ -392,34 +406,42 @@ pub fn verify_did_document_integrity(
     log::debug!("  Multihash code: 0x{:x}", hash_code);
     log::debug!("  Multihash digest: {:?}", hash_digest);
     
-    // 4. 根据哈希算法计算文档哈希（定长栈缓冲，避免每次堆分配 Vec<u8>）
+    // 4. 根据哈希算法计算文档哈希（流式序列化 + 定长栈缓冲，零 JSON 堆分配）
     let mut buf = [0u8; 64];
     let computed_hash: &[u8] = match hash_code {
         0x12 => {
             // SHA-256
             log::debug!("  使用SHA-256计算哈希");
-            let d = Sha256::digest(json.as_bytes());
+            let mut w = DigestWriter(Sha256::new());
+            serde_json::to_writer(&mut w, did_doc).context("序列化DID文档失败")?;
+            let d = w.0.finalize();
             buf[..d.len()].copy_from_slice(&d);
             &buf[..d.len()]
         }
         0x13 => {
             // SHA-512
             log::debug!("  使用SHA-512计算哈希");
-            let d = Sha512::digest(json.as_bytes());
+            let mut w = DigestWriter(Sha512::new());
+            serde_json::to_writer(&mut w, did_doc).context("序列化DID文档失败")?;
+            let d = w.0.finalize();
             buf[..d.len()].copy_from_slice(&d);
             &buf[..d.len()]
         }
         0xb220 => {
             // Blake2b-512
             log::debug!("  使用Blake2b-512计算哈希");
-            let d = Blake2b512::digest(json.as_bytes());
+            let mut w = DigestWriter(Blake2b512::new());
+            serde_json::to_writer(&mut w, did_doc).context("序列化DID文档失败")?;
+            let d = w.0.finalize();
             buf[..d.len()].copy_from_slice(&d);
             &buf[..d.len()]
         }
         0xb260 => {
             // Blake2s-256
             log::debug!("  使用Blake2s-256计算哈希");
-            let d = Blake2s256::digest(json.as_bytes());
+            let mut w = DigestWriter(Blake2s256::new());
+            serde_json::to_writer(&mut w, did_doc).context("序列化DID文档失败")?;
+            let d = w.0.finalize();
             buf[..d.len()].copy_from_slice(&d);
             &buf[..d.len()]
         }
@@ -427,7 +449,9 @@ pub fn verify_did_document_integrity(
             log::warn!("  ⚠️ 不支持的哈希算法: 0x{:x}", hash_code);
             // 默认使用SHA-256
             log::debug!("  回退到SHA-256");
-            let d = Sha256::digest(json.as_bytes());
+            let mut w = DigestWriter(Sha256::new());
+            serde_json::to_writer(&mut w, did_doc).context("序列化DID文档失败")?;
+            let d = w.0.finalize();
             buf[..d.len()].copy_from_slice(&d);
             &buf[..d.len()]
         }
@@ -502,5 +526,29 @@ mod tests {
             Some("+8613800138000")
         );
         assert_eq!(phone_service.id, "#phone");
+    }
+
+    #[test]
+    fn test_digest_writer_matches_string_serialization() {
+        use sha2::{Sha256, Digest};
+
+        let keypair = KeyPair::generate().unwrap();
+        let ipfs_client = IpfsClient::new(None, None, None, None, 30);
+        let builder = DIDBuilder::new(ipfs_client);
+        let libp2p_keypair = LibP2PKeypair::generate_ed25519();
+        let peer_id = PeerId::from(libp2p_keypair.public());
+        let signing_key = SigningKey::from_bytes(&keypair.private_key);
+        let encrypted = encrypt_peer_id(&signing_key, &peer_id).unwrap();
+        let doc = builder.build_did_document(&keypair, &encrypted).unwrap();
+
+        let json = serde_json::to_string(&doc).unwrap();
+        let expected = Sha256::digest(json.as_bytes());
+        let mut w = DigestWriter(Sha256::new());
+        serde_json::to_writer(&mut w, &doc).unwrap();
+        assert_eq!(
+            w.0.finalize().as_slice(),
+            expected.as_slice(),
+            "流式序列化哈希必须与先 to_string 再哈希完全一致"
+        );
     }
 }

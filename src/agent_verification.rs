@@ -291,14 +291,14 @@ impl AgentVerificationManager {
         
         // 准备输入数据
         let cid_hash = self.hash_to_bytes(request.resource_cid.as_bytes());
-        let nonce = request.challenge_nonce.as_bytes().to_vec();
-        
-        // 生成证明
+        let nonce = request.challenge_nonce.as_bytes();
+
+        // 生成证明（栈上 8 字节哈希 + 借用 nonce，省去两次 Vec 堆分配）
         let result = noir_manager.generate_did_binding_proof(
             &keypair,
             &did_document,
             &cid_hash,
-            &nonce,
+            nonce,
         ).await?;
         
         Ok(ZKPProofData {
@@ -320,16 +320,14 @@ impl AgentVerificationManager {
         }
     }
 
-    /// 哈希转字节
-    fn hash_to_bytes(&self, data: &[u8]) -> Vec<u8> {
+    /// 哈希转字节（定长栈数组，避免每次 8 字节堆分配）
+    fn hash_to_bytes(&self, data: &[u8]) -> [u8; 8] {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
-        
+
         let mut hasher = DefaultHasher::new();
         data.hash(&mut hasher);
-        let hash = hasher.finish();
-        
-        hash.to_le_bytes().to_vec()
+        hasher.finish().to_le_bytes()
     }
 
     /// 检查请求是否过期

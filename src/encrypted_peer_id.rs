@@ -51,7 +51,7 @@ pub fn encrypt_peer_id(
         .map_err(|e| anyhow::anyhow!("AES-GCM加密失败: {:?}", e))?;
     
     // 5. 对加密数据签名（用于验证完整性）
-    let mut sig_data = Vec::new();
+    let mut sig_data = Vec::with_capacity(ciphertext.len() + nonce_bytes.len());
     sig_data.extend_from_slice(&ciphertext);
     sig_data.extend_from_slice(&nonce_bytes);
     let signature = did_secret_key.sign(&sig_data);
@@ -92,7 +92,7 @@ pub fn decrypt_peer_id_with_secret(
     log::info!("🔓 解密PeerID（持有私钥）");
     
     // 1. 验证签名（确保数据未被篡改）
-    let mut sig_data = Vec::new();
+    let mut sig_data = Vec::with_capacity(encrypted.ciphertext.len() + encrypted.nonce.len());
     sig_data.extend_from_slice(&encrypted.ciphertext);
     sig_data.extend_from_slice(&encrypted.nonce);
     
@@ -138,7 +138,7 @@ pub fn verify_peer_id_signature(
     log::info!("验证PeerID签名（公开验证）");
     
     // 1. 构造签名数据
-    let mut sig_data = Vec::new();
+    let mut sig_data = Vec::with_capacity(encrypted.ciphertext.len() + encrypted.nonce.len());
     sig_data.extend_from_slice(&encrypted.ciphertext);
     sig_data.extend_from_slice(&encrypted.nonce);
     

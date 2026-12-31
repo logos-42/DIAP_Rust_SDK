@@ -241,7 +241,7 @@ impl AgentAuthManager {
         log::info!("🔄 开始批量认证测试: {}次", count);
         
         let start_time = Instant::now();
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(count.saturating_mul(2));
         let mut success_count = 0;
         
         for i in 0..count {
@@ -264,9 +264,18 @@ impl AgentAuthManager {
         }
         
         let total_time = start_time.elapsed();
-        let failure_count = (count * 2) - success_count;
-        let success_rate = (success_count as f64 / (count * 2) as f64) * 100.0;
-        let average_time = total_time.as_millis() as u64 / (count * 2) as u64;
+        let total_ops = count.saturating_mul(2);
+        let failure_count = total_ops - success_count;
+        let success_rate = if total_ops > 0 {
+            (success_count as f64 / total_ops as f64) * 100.0
+        } else {
+            0.0
+        };
+        let average_time = if total_ops > 0 {
+            total_time.as_millis() as u64 / total_ops as u64
+        } else {
+            0
+        };
         
         let batch_result = BatchAuthResult {
             total_count: count * 2,

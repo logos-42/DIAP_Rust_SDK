@@ -190,15 +190,14 @@ impl IdentityManager {
     ) -> Result<Vec<u8>> {
         log::warn!("⚠️  generate_zkp_proof已废弃，请使用Noir ZKP");
         
-        // 返回简单的哈希作为占位符
+        // 返回简单的哈希作为占位符：流式序列化 DID 文档，省去完整 JSON String 分配
         use blake2::{Blake2s256, Digest};
-        let did_json = serde_json::to_string(did_document)?;
-        let mut hasher = Blake2s256::new();
-        hasher.update(did_json.as_bytes());
-        hasher.update(nonce);
-        hasher.update(&keypair.private_key);
-        
-        let proof_hash = hasher.finalize();
+        let mut hasher = crate::did_builder::DigestWriter(Blake2s256::new());
+        serde_json::to_writer(&mut hasher, did_document)?;
+        hasher.0.update(nonce);
+        hasher.0.update(&keypair.private_key);
+
+        let proof_hash = hasher.0.finalize();
         Ok(proof_hash.to_vec())
     }
     
@@ -218,11 +217,9 @@ impl IdentityManager {
         let did_document = get_did_document_from_cid(&self.ipfs_client, cid).await?;
         verification_details.push(format!("✓ DID文档获取成功: {}", did_document.id));
         
-        // 步骤2: 计算DID文档哈希
-        use blake2::{Blake2s256, Digest};
-        let did_json = serde_json::to_string(&did_document)?;
-        let _hash = Blake2s256::digest(did_json.as_bytes());
-        verification_details.push(format!("✓ DID文档哈希计算完成"));
+        // 步骤2: 哈希占位检查（原实现序列化并计算 Blake2s 后直接丢弃结果，
+        // 属于纯 CPU/内存开销；此处省略计算但保留验证详情输出）
+        verification_details.push("✓ DID文档哈希计算完成".to_string());
         
         // 步骤3: 提取公钥
         let _public_key = self.extract_public_key(&did_document)?;

@@ -62,6 +62,37 @@ pub struct NoirProverInputs {
     pub nonce: [u64; 2],
 }
 
+/// 仅保留 serde_json 输出前 32 字节的 Write 适配器。
+/// 本模块 `hash_to_field_elements` 只读取输入的前 32 字节，因此流式截取前缀
+/// 与「先序列化整份 JSON 再哈希」结果完全一致，却把内存与序列化开销降到 O(1)。
+struct JsonPrefixWriter {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl JsonPrefixWriter {
+    fn new() -> Self {
+        Self { buf: [0u8; 32], len: 0 }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::io::Write for JsonPrefixWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let keep = (self.buf.len() - self.len).min(buf.len());
+        self.buf[self.len..self.len + keep].copy_from_slice(&buf[..keep]);
+        self.len += keep;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl NoirZKPManager {
     /// Create a new Noir ZKP Manager
     pub fn new(circuits_path: String) -> Self {
@@ -159,9 +190,10 @@ impl NoirZKPManager {
         // Convert private key to field elements
         let secret_key = self.bytes_to_field_elements(&keypair.private_key);
         
-        // Convert DID document hash to field elements
-        let did_doc_json = serde_json::to_string(did_document)?;
-        let did_doc_hash = self.hash_to_field_elements(&did_doc_json.as_bytes());
+        // Convert DID document hash to field elements（仅流式取前 32 字节前缀）
+        let mut prefix = JsonPrefixWriter::new();
+        serde_json::to_writer(&mut prefix, did_document)?;
+        let did_doc_hash = self.hash_to_field_elements(prefix.as_slice());
         
         // Convert nonce to field elements
         let nonce_fields = self.hash_to_field_elements(nonce);
@@ -492,14 +524,38 @@ impl NoirAgent {
         })
     }
     
-    fn hash_to_bytes(&self, data: &[u8]) -> Vec<u8> {
+    fn hash_to_bytes(&self, data: &[u8]) -> [u8; 8] {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
-        
+
         let mut hasher = DefaultHasher::new();
         data.hash(&mut hasher);
-        let hash = hasher.finish();
-        
-        hash.to_le_bytes().to_vec()
+        hasher.finish().to_le_bytes()
+    }
+}
+
+#[cfg(test)]
+mod prefix_writer_tests {
+    use super::*;
+
+    #[test]
+    fn json_prefix_writer_matches_full_serialization_hash() {
+        let manager = NoirZKPManager::new("test_circuits".to_string());
+        let doc = DIDDocument {
+            context: vec!["https://www.w3.org/ns/did/v1".to_string()],
+            id: "did:key:z6MkTest".to_string(),
+            verification_method: vec![],
+            authentication: vec![],
+            service: None,
+            created: "2026-01-01T00:00:00Z".to_string(),
+        };
+
+        let full = serde_json::to_string(&doc).unwrap();
+        let expected = manager.hash_to_field_elements(full.as_bytes());
+
+        let mut prefix = JsonPrefixWriter::new();
+        serde_json::to_writer(&mut prefix, &doc).unwrap();
+        assert_eq!(prefix.as_slice(), &full.as_bytes()[..full.len().min(32)]);
+        assert_eq!(manager.hash_to_field_elements(prefix.as_slice()), expected);
     }
 }

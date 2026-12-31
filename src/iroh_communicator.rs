@@ -205,28 +205,29 @@ impl IrohCommunicator {
     /// 连接到远程节点（使用 EndpointAddr 对象, iroh 1.4 API）
     pub async fn connect_to_node_with_addr(&mut self, remote_addr: EndpointAddr) -> Result<String> {
         let remote_node_id = remote_addr.id.to_string();
-        let node_addr_str = remote_node_id.clone();
 
-        log::info!("🔗 连接到节点: {}", node_addr_str);
+        log::info!("🔗 连接到节点: {}", remote_node_id);
 
         // 连接到目标节点（iroh 1.4: connect(endpoint_addr, alpn)）
         let _conn = self.endpoint.connect(remote_addr.clone(), ALPN).await
             .map_err(|e| anyhow!("Failed to connect to node: {}", e))?;
 
-        // 记录连接
+        // 记录连接：节点 ID 字符串只分配 3 次（2 个字段 + 1 个 map key），
+        // 时间戳只取一次，避免重复 SystemTime::now()
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let connection_info = IrohConnection {
             remote_node_id: remote_node_id.clone(),
-            remote_addr: node_addr_str.clone(),
+            remote_addr: remote_node_id.clone(),
             connected: true,
-            connected_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-            last_heartbeat: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            connected_at: now,
+            last_heartbeat: now,
             data_hash: None,
         };
 
         // 存储连接信息和 EndpointAddr
         self.connections.insert(remote_node_id.clone(), (connection_info, remote_addr));
 
-        log::info!("✅ 已连接到节点: {} ({})", remote_node_id, node_addr_str);
+        log::info!("✅ 已连接到节点: {}", remote_node_id);
         Ok(remote_node_id)
     }
 
@@ -268,10 +269,13 @@ impl IrohCommunicator {
         // 序列化消息
         let message_data = serde_json::to_vec(&message)?;
 
-        // 计算BLAKE3哈希用于验证
-        let hash = blake3::hash(&message_data);
-        let data_hash = hash.to_string();
-        
+        // BLAKE3 哈希仅用于 debug 日志：未开 debug 时跳过整消息哈希与 hex 字符串分配
+        let data_hash = if log::log_enabled!(log::Level::Debug) {
+            Some(blake3::hash(&message_data).to_string())
+        } else {
+            None
+        };
+
         // 连接到目标节点并建立QUIC双向流
         let conn = self.endpoint.connect(remote_addr, ALPN).await
             .map_err(|e| anyhow!("Failed to connect for message sending: {}", e))?;
@@ -299,8 +303,12 @@ impl IrohCommunicator {
         )
         .await;
 
-        log::debug!("📤 消息已发送 (消息ID: {}, 哈希: {})",
-                   message.message_id, data_hash);
+        if let Some(ref data_hash) = data_hash {
+            log::debug!("📤 消息已发送 (消息ID: {}, 哈希: {})",
+                       message.message_id, data_hash);
+        } else {
+            log::trace!("📤 消息已发送 (消息ID: {})", message.message_id);
+        }
         Ok(())
     }
 
@@ -453,47 +461,62 @@ impl IrohCommunicator {
             let remote_node_id = conn_future.remote_id();
             log::info!("📨 新连接建立，节点ID: {}", remote_node_id);
 
-            // 处理传入的双向流
-            if let Ok((mut send_stream, mut recv_stream)) = conn_future.accept_bi().await {
-                log::info!("📡 接受双向流");
+            // 逐连接独立任务：慢 peer 或较大消息不再阻塞 accept 循环（队头阻塞）
+            let message_sender = self.message_sender.clone();
+            tokio::spawn(async move {
+                // 处理传入的双向流
+                if let Ok((mut send_stream, mut recv_stream)) = conn_future.accept_bi().await {
+                    log::info!("📡 接受双向流");
 
-                // 按长度帧读（4 字节大端 + body），不依赖对端 EOF
-                let mut len_buf = [0u8; 4];
-                let mut body: Option<Vec<u8>> = None;
-                if recv_stream.read_exact(&mut len_buf).await.is_ok() {
-                    let len = u32::from_be_bytes(len_buf) as usize;
-                    if len > 0 && len <= MAX_MESSAGE_BYTES {
-                        let mut buf = vec![0u8; len];
-                        if recv_stream.read_exact(&mut buf).await.is_ok() {
-                            body = Some(buf);
+                    // 按长度帧读（4 字节大端 + body），不依赖对端 EOF。
+                    // 使用 take().read_to_end 按需增长缓冲，避免 vec![0u8; len]
+                    // 对声明长度做全量零初始化（最坏 8 MiB 无谓分配）。
+                    let mut len_buf = [0u8; 4];
+                    let mut data = Vec::new();
+                    let read_ok = match recv_stream.read_exact(&mut len_buf).await {
+                        Ok(()) => {
+                            let len = u32::from_be_bytes(len_buf) as usize;
+                            if len > 0 && len <= MAX_MESSAGE_BYTES {
+                                use tokio::io::AsyncReadExt;
+                                data.reserve(len.min(64 * 1024));
+                                (&mut recv_stream)
+                                    .take(len as u64)
+                                    .read_to_end(&mut data)
+                                    .await
+                                    .is_ok_and(|n| n == len)
+                            } else {
+                                false
+                            }
+                        }
+                        Err(_) => false,
+                    };
+
+                    if read_ok {
+                        log::info!("📥 收到消息: {} 字节", data.len());
+                        log::debug!("[diap] read {} bytes", data.len());
+
+                        // 反序列化消息
+                        if let Ok(message) = serde_json::from_slice::<IrohMessage>(&data) {
+                            log::info!("📨 收到消息: {} 来自节点: {}",
+                                      message.message_id, remote_node_id);
+
+                            // 通过内部通道发送消息
+                            if let Err(e) = message_sender.send(message) {
+                                log::error!("Failed to forward message: {}", e);
+                            }
+
+                            // 发送响应
+                            let response = b"Message received successfully!";
+                            if let Err(e) = send_stream.write_all(response).await {
+                                log::error!("Failed to send response: {}", e);
+                            }
                         }
                     }
-                }
-                if let Some(data) = body {
-                    log::info!("📥 收到消息: {} 字节", data.len());
-                    log::debug!("[diap] read {} bytes", data.len());
 
-                    // 反序列化消息
-                    if let Ok(message) = serde_json::from_slice::<IrohMessage>(&data) {
-                        log::info!("📨 收到消息: {} 来自节点: {}", 
-                                  message.message_id, remote_node_id);
-                        
-                        // 通过内部通道发送消息
-                        if let Err(e) = self.message_sender.send(message) {
-                            log::error!("Failed to forward message: {}", e);
-                        }
-                        
-                        // 发送响应
-                        let response = b"Message received successfully!";
-                        if let Err(e) = send_stream.write_all(response).await {
-                            log::error!("Failed to send response: {}", e);
-                        }
-                    }
+                    // 关闭流
+                    send_stream.finish().map_err(|e| log::error!("Failed to finish stream: {}", e)).ok();
                 }
-                
-                // 关闭流
-                send_stream.finish().map_err(|e| log::error!("Failed to finish stream: {}", e)).ok();
-            }
+            });
         }
         
         Ok(())

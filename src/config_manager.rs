@@ -150,12 +150,13 @@ impl Default for DIAPConfig {
 impl DIAPConfig {
     /// 从文件加载配置
     pub fn from_file(path: &PathBuf) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
+        // 直接从文件流解析 TOML，避免先把整份配置读入 String 再解析
+        let file = std::fs::File::open(path)
             .with_context(|| format!("无法读取配置文件: {:?}", path))?;
-        
-        let config: DIAPConfig = toml::from_str(&content)
+
+        let config: DIAPConfig = toml::from_reader(std::io::BufReader::new(file))
             .with_context(|| format!("无法解析配置文件: {:?}", path))?;
-        
+
         Ok(config)
     }
     

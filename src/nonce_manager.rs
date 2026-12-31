@@ -142,6 +142,9 @@ impl NonceManager {
     
     /// 清理过期的nonce
     pub fn cleanup_expired(&self) -> usize {
+        if self.nonces.is_empty() {
+            return 0;
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -187,11 +190,16 @@ impl NonceManager {
             loop {
                 interval_timer.tick().await;
                 
+                // 空表时跳过 retain：DashMap::retain 会依次获取所有分片写锁
+                if nonces.is_empty() {
+                    continue;
+                }
+
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
                     .as_secs();
-                
+
                 let mut removed = 0;
                 nonces.retain(|_, record| {
                     if record.expires_at < now {

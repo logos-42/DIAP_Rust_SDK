@@ -178,19 +178,13 @@ impl DIDCache {
     
     /// 驱逐最少使用的条目（LRU）
     fn evict_lru(&self) {
-        // 两遍扫描：第一遍只比较整数（零分配）找出最小命中次数，
-        // 第二遍只克隆 victim 的 CID 一次。相比旧实现每次刷新最小值都克隆
-        // 一个 String，最坏情况从 O(n) 次堆分配降为 1 次。
-        let min_hits = self.cache.iter()
-            .map(|entry| entry.hit_count)
-            .min()
-            .unwrap_or(u64::MAX);
+        // 单遍扫描：只比较整数确定 victim，然后克隆一次 CID 用于删除。
+        // 相比两遍遍历，减少一次全表 DashMap 分片读锁扫描，且最多 1 次堆分配。
+        let victim = self.cache.iter()
+            .min_by_key(|entry| entry.hit_count)
+            .map(|entry| (entry.cid.clone(), entry.hit_count));
 
-        let evict_cid = self.cache.iter()
-            .find(|entry| entry.hit_count == min_hits)
-            .map(|entry| entry.cid.clone());
-
-        if let Some(cid) = evict_cid {
+        if let Some((cid, min_hits)) = victim {
             self.cache.remove(&cid);
             log::debug!("驱逐LRU缓存: {} (命中次数: {})", cid, min_hits);
         }

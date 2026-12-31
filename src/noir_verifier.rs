@@ -215,13 +215,53 @@ impl ImprovedNoirZKPManager {
         public_inputs: &[u8],
         _expected_output: &str,
     ) -> Result<NoirVerificationResult> {
-        // 检查Noir是否可用
-        if self.verifier.check_noir_available().await {
+        // nargo 是否在 PATH 中属于进程级稳定事实；此前每次验证都 fork/exec
+        // 一次 `nargo --version`，在高频验证路径上是显著的进程创建开销。
+        // 使用 OnceLock 缓存探测结果：并发调用只探测一次，其余直接读取 bool。
+        static NOIR_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let available = *NOIR_AVAILABLE.get_or_init(|| {
+            // 复用底层探测逻辑的同步等价实现，避免在 OnceLock 初始化中跨 .await
+            NoirVerifier::probe_noir_available_sync()
+        });
+
+        if available {
             log::info!("🎯 使用真正的Noir验证器");
             self.verifier.verify_proof(proof, public_inputs, _expected_output).await
         } else {
             log::warn!("⚠️  Noir不可用，使用简化验证器");
             self.verifier.verify_proof_simplified(proof, public_inputs, _expected_output).await
+        }
+    }
+}
+
+impl NoirVerifier {
+    /// 同步探测 nargo 是否可用（供进程级一次性缓存使用）
+    fn probe_noir_available_sync() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            if std::process::Command::new("nargo")
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+            {
+                return true;
+            }
+            if std::process::Command::new("wsl")
+                .args(["-d", "Ubuntu", "--", "bash", "-c", "which nargo && nargo --version"])
+                .output()
+                .is_ok_and(|output| output.status.success())
+            {
+                return true;
+            }
+            false
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::process::Command::new("nargo")
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
         }
     }
 }
@@ -243,5 +283,13 @@ mod tests {
         
         assert!(result.is_valid);
         assert!(result.error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_improved_verifier_cached_availability() {
+        let verifier = ImprovedNoirZKPManager::new("test_circuits".to_string());
+        let first = verifier.verify_proof(b"proof", b"inputs", "output").await.unwrap();
+        let second = verifier.verify_proof(b"proof", b"inputs", "output").await.unwrap();
+        assert_eq!(first.is_valid, second.is_valid, "重复验证应走同一后端缓存路径");
     }
 }
