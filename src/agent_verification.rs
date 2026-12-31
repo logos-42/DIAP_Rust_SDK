@@ -52,6 +52,9 @@ pub struct AgentVerificationResponse {
     pub error_message: Option<String>,
 }
 
+/// 单个缓存中最多保留的有效验证结果数，防止 proof 数据无界增长
+const MAX_VERIFICATION_CACHE_ENTRIES: usize = 1000;
+
 /// 智能体验证管理器
 pub struct AgentVerificationManager {
     /// Noir电路路径
@@ -109,9 +112,17 @@ impl AgentVerificationManager {
                     error_message: None,
                 };
 
-                // 缓存结果
+                // 缓存结果（有界：达到上限时先清过期，仍满则淘汰一条）
+                if self.verification_cache.len() >= MAX_VERIFICATION_CACHE_ENTRIES {
+                    self.cleanup_expired_cache();
+                    if self.verification_cache.len() >= MAX_VERIFICATION_CACHE_ENTRIES {
+                        if let Some(victim) = self.verification_cache.keys().next().cloned() {
+                            self.verification_cache.remove(&victim);
+                        }
+                    }
+                }
                 self.verification_cache.insert(cache_key, response.clone());
-                
+
                 log::info!("✅ 智能体验证成功");
                 Ok(response)
             }
@@ -164,7 +175,7 @@ impl AgentVerificationManager {
     ) -> Result<Vec<AgentVerificationResponse>> {
         log::info!("🔄 开始批量验证 {} 个智能体", requests.len());
         
-        let mut responses = Vec::new();
+        let mut responses = Vec::with_capacity(requests.len());
         let mut success_count = 0;
         
         for request in requests {
@@ -208,33 +219,36 @@ impl AgentVerificationManager {
     /// 清理过期缓存
     pub fn cleanup_expired_cache(&mut self) {
         let current_time = self.get_current_timestamp();
-        let mut expired_keys = Vec::new();
-        
-        for (key, response) in &self.verification_cache {
+        let mut expired_count = 0;
+
+        // 原地 retain：避免克隆所有过期 key 并二次哈希查找
+        self.verification_cache.retain(|_, response| {
             // 假设缓存有效期1小时
-            if current_time - response.verification_timestamp > 3600 {
-                expired_keys.push(key.clone());
+            if current_time.saturating_sub(response.verification_timestamp) > 3600 {
+                expired_count += 1;
+                false
+            } else {
+                true
             }
-        }
-        
-        let expired_count = expired_keys.len();
-        for key in expired_keys {
-            self.verification_cache.remove(&key);
-        }
-        
+        });
+
         log::info!("🧹 清理了 {} 个过期缓存", expired_count);
     }
 
     /// 获取缓存统计
     pub fn get_cache_stats(&self) -> CacheStats {
+        let mut verified = 0usize;
+        let mut failed = 0usize;
+        // 单遍统计，替代原来的两次全表遍历
+        for response in self.verification_cache.values() {
+            match response.status {
+                AgentVerificationStatus::Verified => verified += 1,
+                AgentVerificationStatus::Failed => failed += 1,
+                _ => {}
+            }
+        }
         let total = self.verification_cache.len();
-        let verified = self.verification_cache.values()
-            .filter(|r| matches!(r.status, AgentVerificationStatus::Verified))
-            .count();
-        let failed = self.verification_cache.values()
-            .filter(|r| matches!(r.status, AgentVerificationStatus::Failed))
-            .count();
-        
+
         CacheStats {
             total_entries: total,
             verified_count: verified,
@@ -377,5 +391,36 @@ mod tests {
     async fn test_verification_manager_creation() {
         let manager = AgentVerificationManager::new("./noir_circuits".to_string());
         assert_eq!(manager.verification_cache.len(), 0);
+    }
+
+    #[test]
+    fn test_cache_stats_and_cleanup_single_pass() {
+        let mut manager = AgentVerificationManager::new("./noir_circuits".to_string());
+        let now = manager.get_current_timestamp();
+        manager.verification_cache.insert("fresh".to_string(), AgentVerificationResponse {
+            status: AgentVerificationStatus::Verified,
+            proof: Some(vec![1, 2, 3]),
+            public_inputs: None,
+            circuit_output: None,
+            verification_timestamp: now,
+            error_message: None,
+        });
+        manager.verification_cache.insert("stale".to_string(), AgentVerificationResponse {
+            status: AgentVerificationStatus::Failed,
+            proof: None,
+            public_inputs: None,
+            circuit_output: None,
+            verification_timestamp: now.saturating_sub(7200),
+            error_message: None,
+        });
+
+        let stats = manager.get_cache_stats();
+        assert_eq!(stats.total_entries, 2);
+        assert_eq!(stats.verified_count, 1);
+        assert_eq!(stats.failed_count, 1);
+
+        manager.cleanup_expired_cache();
+        assert_eq!(manager.verification_cache.len(), 1);
+        assert!(manager.verification_cache.contains_key("fresh"));
     }
 }

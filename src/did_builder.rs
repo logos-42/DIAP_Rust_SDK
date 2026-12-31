@@ -390,50 +390,59 @@ pub fn verify_did_document_integrity(
     let hash_digest = multihash.digest();
     
     log::debug!("  Multihash code: 0x{:x}", hash_code);
-    log::debug!("  Multihash digest: {}", hex::encode(hash_digest));
+    log::debug!("  Multihash digest: {:?}", hash_digest);
     
-    // 4. 根据哈希算法计算文档哈希
-    let computed_hash: Vec<u8> = match hash_code {
+    // 4. 根据哈希算法计算文档哈希（定长栈缓冲，避免每次堆分配 Vec<u8>）
+    let mut buf = [0u8; 64];
+    let computed_hash: &[u8] = match hash_code {
         0x12 => {
             // SHA-256
             log::debug!("  使用SHA-256计算哈希");
-            Sha256::digest(json.as_bytes()).to_vec()
+            let d = Sha256::digest(json.as_bytes());
+            buf[..d.len()].copy_from_slice(&d);
+            &buf[..d.len()]
         }
         0x13 => {
             // SHA-512
             log::debug!("  使用SHA-512计算哈希");
-            Sha512::digest(json.as_bytes()).to_vec()
+            let d = Sha512::digest(json.as_bytes());
+            buf[..d.len()].copy_from_slice(&d);
+            &buf[..d.len()]
         }
         0xb220 => {
             // Blake2b-512
             log::debug!("  使用Blake2b-512计算哈希");
-            Blake2b512::digest(json.as_bytes()).to_vec()
+            let d = Blake2b512::digest(json.as_bytes());
+            buf[..d.len()].copy_from_slice(&d);
+            &buf[..d.len()]
         }
         0xb260 => {
             // Blake2s-256
             log::debug!("  使用Blake2s-256计算哈希");
-            Blake2s256::digest(json.as_bytes()).to_vec()
+            let d = Blake2s256::digest(json.as_bytes());
+            buf[..d.len()].copy_from_slice(&d);
+            &buf[..d.len()]
         }
         _ => {
             log::warn!("  ⚠️ 不支持的哈希算法: 0x{:x}", hash_code);
             // 默认使用SHA-256
             log::debug!("  回退到SHA-256");
-            Sha256::digest(json.as_bytes()).to_vec()
+            let d = Sha256::digest(json.as_bytes());
+            buf[..d.len()].copy_from_slice(&d);
+            &buf[..d.len()]
         }
     };
-    
-    log::debug!("  计算的哈希: {}", hex::encode(&computed_hash));
-    
+
+    log::debug!("  计算的哈希: {:?}", computed_hash);
+
     // 5. 比较哈希值
-    let hashes_match = computed_hash.as_slice() == hash_digest;
-    
+    let hashes_match = computed_hash == hash_digest;
+
     if hashes_match {
         log::info!("✅ DID文档哈希与CID匹配");
     } else {
         log::warn!("❌ DID文档哈希与CID不匹配");
-        log::debug!("  预期: {}", hex::encode(hash_digest));
-        log::debug!("  实际: {}", hex::encode(&computed_hash));
-        log::debug!("  哈希算法: 0x{:x}", hash_code);
+        log::debug!("  预期: {:?}, 实际: {:?}, 哈希算法: 0x{:x}", hash_digest, computed_hash, hash_code);
     }
     
     Ok(hashes_match)

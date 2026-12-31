@@ -34,10 +34,13 @@ pub struct CircuitMetadata {
     pub circuit_hash: String,
 }
 
+/// 单个证明缓存上限，防止大量不同输入导致无界内存增长
+const MAX_PROOF_CACHE_ENTRIES: usize = 10_000;
+
 /// 嵌入的Noir ZKP管理器
 pub struct EmbeddedNoirZKPManager {
     circuit: EmbeddedCircuit,
-    cache: HashMap<String, Vec<u8>>,
+    cache: HashMap<[u8; 32], Vec<u8>>,
 }
 
 impl EmbeddedNoirZKPManager {
@@ -132,8 +135,9 @@ impl EmbeddedNoirZKPManager {
         
         log::info!("🔐 使用嵌入电路生成证明");
         
-        // 检查缓存
-        let cache_key = format!("proof_{}", inputs.hash());
+        // 检查缓存：直接用 32 字节 SHA-256 摘要作 key，消除 hex 编码与
+        // format!("proof_...") 的两次 String 分配
+        let cache_key = inputs.hash_bytes();
         if let Some(cached_proof) = self.cache.get(&cache_key) {
             log::info!("✅ 使用缓存的证明");
             return Ok(NoirProofResult {
@@ -144,11 +148,14 @@ impl EmbeddedNoirZKPManager {
                 generation_time_ms: 0,
             });
         }
-        
+
         // 使用嵌入的电路逻辑生成证明
         let proof = self.execute_embedded_circuit(inputs)?;
-        
-        // 缓存证明
+
+        // 缓存证明（有界，避免长期运行内存泄漏）
+        if self.cache.len() >= MAX_PROOF_CACHE_ENTRIES {
+            self.cache.clear();
+        }
         self.cache.insert(cache_key, proof.clone());
         
         let generation_time = start_time.elapsed().as_millis() as u64;
@@ -294,24 +301,29 @@ pub struct NoirProverInputs {
 }
 
 impl NoirProverInputs {
-    /// 计算输入哈希（用于缓存键）
+    /// 计算输入哈希（用于缓存键，保持原有 hex 字符串 API）
     pub fn hash(&self) -> String {
+        hex::encode(self.hash_bytes())
+    }
+
+    /// 计算 32 字节原始摘要，供内部无分配缓存键使用
+    fn hash_bytes(&self) -> [u8; 32] {
         use sha2::{Sha256, Digest};
         let mut hasher = Sha256::new();
         hasher.update(self.expected_did_hash.as_bytes());
         hasher.update(self.public_key_hash.as_bytes());
         hasher.update(self.nonce_hash.as_bytes());
         hasher.update(self.expected_output.as_bytes());
-        hex::encode(hasher.finalize())
+        hasher.finalize().into()
     }
-    
-    /// 序列化公共输入
+
+    /// 序列化公共输入（直接序列化引用数组，无字段克隆，输出字节完全一致）
     pub fn serialize_public_inputs(&self) -> Result<Vec<u8>> {
-        let public_inputs = vec![
-            self.expected_did_hash.clone(),
-            self.public_key_hash.clone(),
-            self.nonce_hash.clone(),
-            self.expected_output.clone(),
+        let public_inputs: [&str; 4] = [
+            &self.expected_did_hash,
+            &self.public_key_hash,
+            &self.nonce_hash,
+            &self.expected_output,
         ];
         Ok(serde_json::to_vec(&public_inputs)?)
     }
@@ -364,6 +376,12 @@ mod tests {
         let verify_result = manager.verify_proof(&proof_result.proof, &proof_result.public_inputs).await;
         assert!(verify_result.is_ok());
         assert!(verify_result.unwrap().is_valid);
+
+        // 相同输入应命中证明缓存（generation_time_ms == 0，且不增长缓存条目）
+        let cached = manager.generate_proof(&inputs).await.unwrap();
+        assert_eq!(cached.proof, proof_result.proof);
+        assert_eq!(cached.generation_time_ms, 0);
+        assert_eq!(manager.get_cache_stats().total_entries, 1);
     }
     
     #[test]

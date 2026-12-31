@@ -13,7 +13,7 @@ use crate::noir_embedded::EmbeddedNoirZKPManager;
 use crate::noir_zkp::NoirZKPManager;
 
 #[cfg(feature = "arkworks-zkp")]
-use crate::key_generator::{generate_simple_zkp_keys, ensure_zkp_keys_exist};
+use crate::key_generator::ensure_zkp_keys_exist;
 
 /// 通用Noir后端类型
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,13 +321,8 @@ impl UniversalNoirManager {
         
         let start_time = std::time::Instant::now();
         
-        // 使用arkworks生成密钥（如果可用）
-        #[cfg(feature = "arkworks-zkp")]
-        let (_proving_key, _verification_key) = generate_simple_zkp_keys()?;
-        
-        #[cfg(not(feature = "arkworks-zkp"))]
-        let (_proving_key, _verification_key): (Vec<u8>, Vec<u8>) = (vec![], vec![]);
-        
+        // 原实现每次生成证明都调用已废弃的 generate_simple_zkp_keys()，
+        // 它只返回两个空 Vec 并打 3 条日志，属于纯开销；此处直接省略。
         // 简化的证明生成逻辑
         let proof_data = format!(
             "ARKWORKS_PROOF_{}_{}_{}_{}",
@@ -500,13 +495,13 @@ pub struct NoirProverInputs {
 }
 
 impl NoirProverInputs {
-    /// 序列化公共输入
+    /// 序列化公共输入（直接序列化引用数组，无字段克隆，输出字节完全一致）
     pub fn serialize_public_inputs(&self) -> Result<Vec<u8>> {
-        let public_inputs = vec![
-            self.expected_did_hash.clone(),
-            self.public_key_hash.clone(),
-            self.nonce_hash.clone(),
-            self.expected_output.clone(),
+        let public_inputs: [&str; 4] = [
+            &self.expected_did_hash,
+            &self.public_key_hash,
+            &self.nonce_hash,
+            &self.expected_output,
         ];
         Ok(serde_json::to_vec(&public_inputs)?)
     }

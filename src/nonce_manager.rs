@@ -84,13 +84,11 @@ impl NonceManager {
     /// * `Ok(false)` - nonce已被使用（重放攻击）
     /// * `Err` - nonce格式错误或已过期
     pub fn verify_and_record(&self, nonce: &str, did: &str) -> Result<bool> {
-        // 1. 解析nonce
-        let parts: Vec<&str> = nonce.split(':').collect();
-        if parts.len() < 2 {
-            return Err(anyhow::anyhow!("Nonce格式错误"));
-        }
-        
-        let timestamp: u64 = parts[0].parse()
+        // 1. 解析nonce（split_once 避免分配 Vec<&str>）
+        let (timestamp_str, _) = nonce.split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("Nonce格式错误"))?;
+
+        let timestamp: u64 = timestamp_str.parse()
             .context("无法解析时间戳")?;
         
         // 2. 检查时间戳是否在有效期内
@@ -110,24 +108,26 @@ impl NonceManager {
             ));
         }
         
-        // 3. 检查是否已被使用
-        if self.nonces.contains_key(nonce) {
-            log::warn!("检测到重放攻击！Nonce已被使用: {}", nonce);
-            return Ok(false);
+        // 3-4. 原子检查并记录：单次 entry 查找，消除 contains_key + insert 的
+        // 双重哈希与并发重放竞态（TOCTOU）。
+        let key = nonce.to_string();
+        match self.nonces.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                log::warn!("检测到重放攻击！Nonce已被使用: {}", nonce);
+                Ok(false)
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let record = NonceRecord {
+                    nonce: nonce.to_string(),
+                    used_at: now,
+                    did: did.to_string(),
+                    expires_at: now + self.validity_duration,
+                };
+                entry.insert(record);
+                log::debug!("✓ Nonce验证通过并已记录: {}", nonce);
+                Ok(true)
+            }
         }
-        
-        // 4. 记录nonce
-        let record = NonceRecord {
-            nonce: nonce.to_string(),
-            used_at: now,
-            did: did.to_string(),
-            expires_at: now + self.validity_duration,
-        };
-        
-        self.nonces.insert(nonce.to_string(), record);
-        
-        log::debug!("✓ Nonce验证通过并已记录: {}", nonce);
-        Ok(true)
     }
     
     /// 检查nonce是否已被使用
@@ -295,6 +295,30 @@ mod tests {
         
         let result = manager.verify_and_record("invalid", "did:key:test");
         assert!(result.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_replay_is_atomic() {
+        let manager = Arc::new(NonceManager::new(Some(300), Some(60)));
+        let nonce = NonceManager::generate_nonce();
+
+        let mut handles = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let m = Arc::clone(&manager);
+            let n = nonce.clone();
+            handles.push(tokio::spawn(async move {
+                m.verify_and_record(&n, "did:key:test").unwrap()
+            }));
+        }
+
+        let mut accepted = 0;
+        for h in handles {
+            if h.await.unwrap() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 1, "同一个 nonce 并发提交只能有一个通过");
+        assert_eq!(manager.count(), 1);
     }
 }
 

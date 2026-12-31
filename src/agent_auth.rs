@@ -158,7 +158,7 @@ impl AgentAuthManager {
         let result = AuthResult {
             success: true,
             agent_id: keypair.did.clone(),
-            proof: Some(proof.clone()),
+            proof: Some(proof),
             verification_details: vec![
                 "✓ 证明生成成功".to_string(),
                 format!("✓ 处理时间: {:?}", processing_time),

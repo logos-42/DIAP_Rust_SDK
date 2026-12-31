@@ -97,19 +97,21 @@ impl DIDCache {
         if self.cache.len() >= self.max_entries {
             self.evict_lru();
         }
-        
+
         let now = Self::current_timestamp();
+        // 只克隆一次：原始 String 移入 entry.cid，克隆作为 map key。
+        let key = cid.clone();
         let entry = CacheEntry {
             document,
-            cid: cid.clone(),
+            cid,
             cached_at: now,
             expires_at: now + self.ttl,
             hit_count: 0,
         };
-        
-        self.cache.insert(cid.clone(), entry);
-        log::debug!("✓ 已缓存DID文档: {}", cid);
-        
+
+        log::debug!("✓ 已缓存DID文档: {}", key);
+        self.cache.insert(key, entry);
+
         Ok(())
     }
     
@@ -152,9 +154,12 @@ impl DIDCache {
     
     /// 清理过期条目
     pub fn cleanup_expired(&self) -> usize {
+        if self.cache.is_empty() {
+            return 0;
+        }
         let now = Self::current_timestamp();
         let mut removed = 0;
-        
+
         self.cache.retain(|_, entry| {
             if entry.expires_at < now {
                 removed += 1;
@@ -173,17 +178,18 @@ impl DIDCache {
     
     /// 驱逐最少使用的条目（LRU）
     fn evict_lru(&self) {
-        // 找到命中次数最少的条目
-        let mut min_hits = u64::MAX;
-        let mut evict_cid: Option<String> = None;
-        
-        for entry in self.cache.iter() {
-            if entry.hit_count < min_hits {
-                min_hits = entry.hit_count;
-                evict_cid = Some(entry.cid.clone());
-            }
-        }
-        
+        // 两遍扫描：第一遍只比较整数（零分配）找出最小命中次数，
+        // 第二遍只克隆 victim 的 CID 一次。相比旧实现每次刷新最小值都克隆
+        // 一个 String，最坏情况从 O(n) 次堆分配降为 1 次。
+        let min_hits = self.cache.iter()
+            .map(|entry| entry.hit_count)
+            .min()
+            .unwrap_or(u64::MAX);
+
+        let evict_cid = self.cache.iter()
+            .find(|entry| entry.hit_count == min_hits)
+            .map(|entry| entry.cid.clone());
+
         if let Some(cid) = evict_cid {
             self.cache.remove(&cid);
             log::debug!("驱逐LRU缓存: {} (命中次数: {})", cid, min_hits);
@@ -204,18 +210,23 @@ impl DIDCache {
         let ttl = self.ttl;
         
         tokio::spawn(async move {
-            // 每隔TTL/4清理一次
-            let interval = Duration::from_secs(ttl / 4);
+            // 每隔 max(TTL/4, 1s) 清理一次：TTL < 4s 时避免 0 周期导致的忙循环
+            let interval = Duration::from_secs((ttl / 4).max(1));
             let mut interval_timer = tokio::time::interval(interval);
-            
+
             loop {
                 interval_timer.tick().await;
-                
+
+                // 空缓存时不调用 retain（DashMap::retain 会依次获取所有分片写锁）
+                if cache.is_empty() {
+                    continue;
+                }
+
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
                     .as_secs();
-                
+
                 let mut removed = 0;
                 cache.retain(|_, entry| {
                     if entry.expires_at < now {
@@ -225,7 +236,7 @@ impl DIDCache {
                         true
                     }
                 });
-                
+
                 if removed > 0 {
                     log::debug!("🧹 后台清理了 {} 个过期DID缓存", removed);
                 }

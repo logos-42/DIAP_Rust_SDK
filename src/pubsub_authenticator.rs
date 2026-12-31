@@ -118,32 +118,33 @@ pub struct TopicConfig {
     pub require_signature: bool,
 }
 
+/// 本地身份快照：合并原三个独立 RwLock，避免每条消息三次加锁与复制私钥
+struct LocalIdentity {
+    keypair: Arc<KeyPair>,
+    peer_id: PeerId,
+    cid: String,
+}
+
 /// Pubsub认证器
 pub struct PubsubAuthenticator {
     /// 身份管理器
     identity_manager: Arc<IdentityManager>,
-    
+
     /// Nonce管理器
     nonce_manager: Arc<NonceManager>,
-    
+
     /// DID文档缓存
     did_cache: Arc<DIDCache>,
-    
-    /// 本地密钥对
-    keypair: Arc<RwLock<Option<KeyPair>>>,
-    
-    /// 本地PeerID
-    peer_id: Arc<RwLock<Option<PeerId>>>,
-    
-    /// 本地DID的CID
-    local_cid: Arc<RwLock<Option<String>>>,
-    
+
+    /// 本地身份（单次加锁读取，Arc 共享密钥对）
+    local_identity: Arc<RwLock<Option<Arc<LocalIdentity>>>>,
+
     /// 主题配置
     topic_configs: Arc<RwLock<HashMap<String, TopicConfig>>>,
-    
+
     /// 订阅的主题列表
     subscribed_topics: Arc<RwLock<Vec<String>>>,
-    
+
     /// 消息统计
     message_stats: Arc<RwLock<HashMap<String, u64>>>, // topic -> message_count
 }
@@ -156,20 +157,18 @@ impl PubsubAuthenticator {
         did_cache: Option<DIDCache>,
     ) -> Self {
         log::info!("🔐 创建Pubsub认证器");
-        
+
         Self {
             identity_manager: Arc::new(identity_manager),
             nonce_manager: Arc::new(nonce_manager.unwrap_or_default()),
             did_cache: Arc::new(did_cache.unwrap_or_default()),
-            keypair: Arc::new(RwLock::new(None)),
-            peer_id: Arc::new(RwLock::new(None)),
-            local_cid: Arc::new(RwLock::new(None)),
+            local_identity: Arc::new(RwLock::new(None)),
             topic_configs: Arc::new(RwLock::new(HashMap::new())),
             subscribed_topics: Arc::new(RwLock::new(Vec::new())),
             message_stats: Arc::new(RwLock::new(HashMap::new())),
         }
     }
-    
+
     /// 设置本地身份
     pub async fn set_local_identity(
         &self,
@@ -177,23 +176,23 @@ impl PubsubAuthenticator {
         peer_id: PeerId,
         cid: String,
     ) -> Result<()> {
-        *self.keypair.write().await = Some(keypair);
-        *self.peer_id.write().await = Some(peer_id);
-        *self.local_cid.write().await = Some(cid.clone());
-        
+        *self.local_identity.write().await = Some(Arc::new(LocalIdentity {
+            keypair: Arc::new(keypair),
+            peer_id,
+            cid: cid.clone(),
+        }));
+
         log::info!("✓ 设置本地身份");
         log::info!("  CID: {}", cid);
-        
+
         Ok(())
     }
     
     /// 配置主题策略
     pub async fn configure_topic(&self, config: TopicConfig) -> Result<()> {
-        let topic_name = config.name.clone();
-        self.topic_configs.write().await.insert(topic_name.clone(), config);
-        
-        log::info!("✓ 配置主题: {}", topic_name);
-        
+        log::info!("✓ 配置主题: {}", config.name);
+        self.topic_configs.write().await.insert(config.name.clone(), config);
+
         Ok(())
     }
     
@@ -205,22 +204,16 @@ impl PubsubAuthenticator {
         content: &[u8],
         to_did: Option<String>,
     ) -> Result<AuthenticatedMessage> {
-        // 1. 检查本地身份
-        let keypair = self.keypair.read().await
+        // 1. 检查本地身份（单次读锁 + Arc 共享，不再复制 32 字节私钥与 DID 字符串）
+        let identity = self.local_identity.read().await
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("未设置本地身份"))?
             .clone();
-        
-        let peer_id = self.peer_id.read().await
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("未设置PeerID"))?
-            .to_string();
-        
-        let cid = self.local_cid.read().await
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("未设置CID"))?
-            .clone();
-        
+
+        let keypair = &identity.keypair;
+        let peer_id = identity.peer_id.to_string();
+        let cid = identity.cid.clone();
+
         // 2. 生成nonce
         let nonce = NonceManager::generate_nonce();
         
@@ -242,7 +235,7 @@ impl PubsubAuthenticator {
         use ed25519_dalek::{SigningKey, Signer};
         let signing_key = SigningKey::from_bytes(&keypair.private_key);
         
-        let mut sign_data = Vec::new();
+        let mut sign_data = Vec::with_capacity(content.len() + nonce.len() + topic.len());
         sign_data.extend_from_slice(content);
         sign_data.extend_from_slice(nonce.as_bytes());
         sign_data.extend_from_slice(topic.as_bytes());
@@ -299,31 +292,34 @@ impl PubsubAuthenticator {
             }
         }
         
-        // 2. 检查主题授权
-        let topic_config = self.topic_configs.read().await;
-        if let Some(config) = topic_config.get(&message.topic) {
-            match &config.policy {
-                TopicPolicy::AllowAuthenticated => {
-                    // 通过认证即可
-                }
-                TopicPolicy::AllowList(allowed) => {
-                    if !allowed.contains(&message.from_did) {
-                        verified = false;
-                        details.push(format!("✗ DID不在允许列表中"));
+        // 2. 检查主题授权（读锁仅在此作用域内持有，不跨越后续网络 I/O 与 ZKP 验证，
+        //    避免阻塞 configure_topic 写锁）
+        {
+            let topic_config = self.topic_configs.read().await;
+            if let Some(config) = topic_config.get(&message.topic) {
+                match &config.policy {
+                    TopicPolicy::AllowAuthenticated => {
+                        // 通过认证即可
                     }
-                }
-                TopicPolicy::DenyList(denied) => {
-                    if denied.contains(&message.from_did) {
-                        verified = false;
-                        details.push(format!("✗ DID在拒绝列表中"));
+                    TopicPolicy::AllowList(allowed) => {
+                        if !allowed.contains(&message.from_did) {
+                            verified = false;
+                            details.push("✗ DID不在允许列表中".to_string());
+                        }
                     }
-                }
-                TopicPolicy::Custom => {
-                    // 自定义验证逻辑
+                    TopicPolicy::DenyList(denied) => {
+                        if denied.contains(&message.from_did) {
+                            verified = false;
+                            details.push("✗ DID在拒绝列表中".to_string());
+                        }
+                    }
+                    TopicPolicy::Custom => {
+                        // 自定义验证逻辑
+                    }
                 }
             }
         }
-        
+
         // 3. 获取DID文档（先从缓存）
         let did_document = if let Some(doc) = self.did_cache.get(&message.did_cid) {
             details.push("✓ 从缓存获取DID文档".to_string());
@@ -392,7 +388,9 @@ impl PubsubAuthenticator {
             message.signature.as_slice().try_into().context("签名长度错误")?
         );
         
-        let mut sign_data = Vec::new();
+        let mut sign_data = Vec::with_capacity(
+            message.content.len() + message.nonce.len() + message.topic.len()
+        );
         sign_data.extend_from_slice(&message.content);
         sign_data.extend_from_slice(message.nonce.as_bytes());
         sign_data.extend_from_slice(message.topic.as_bytes());
@@ -459,7 +457,8 @@ impl PubsubAuthenticator {
     /// 订阅主题
     pub async fn subscribe_topic(&self, topic: &str) -> Result<()> {
         let mut topics = self.subscribed_topics.write().await;
-        if !topics.contains(&topic.to_string()) {
+        // 直接用 &str 比较，避免重复订阅时额外分配 String
+        if !topics.iter().any(|t| t == topic) {
             topics.push(topic.to_string());
             log::info!("✓ 订阅主题: {}", topic);
         }
@@ -482,7 +481,12 @@ impl PubsubAuthenticator {
     /// 更新消息统计
     pub async fn update_message_stats(&self, topic: &str) {
         let mut stats = self.message_stats.write().await;
-        *stats.entry(topic.to_string()).or_insert(0) += 1;
+        // 已存在主题直接按 &str 定位，避免每条消息分配 key String
+        if let Some(count) = stats.get_mut(topic) {
+            *count += 1;
+        } else {
+            stats.insert(topic.to_string(), 1);
+        }
     }
     
     /// 获取消息统计

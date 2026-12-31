@@ -280,10 +280,12 @@ impl IrohCommunicator {
         
         // 2026-11-11: 4 字节大端长度前缀 + body。以前只 write + finish，
         // 对端 read_to_end 依赖 EOF 通知，实测会一直挂起；长度帧让接收端按长度读。
-        let mut framed = Vec::with_capacity(4 + message_data.len());
-        framed.extend_from_slice(&(message_data.len() as u32).to_be_bytes());
-        framed.extend_from_slice(&message_data);
-        send_stream.write_all(&framed).await
+        // 分两次 write_all 写入前缀与 body，线格式完全一致，但省掉一次整消息
+        // 拷贝与最多 8 MiB 的额外峰值缓冲。
+        let len_prefix = (message_data.len() as u32).to_be_bytes();
+        send_stream.write_all(&len_prefix).await
+            .map_err(|e| anyhow!("Failed to write message length: {}", e))?;
+        send_stream.write_all(&message_data).await
             .map_err(|e| anyhow!("Failed to write message data: {}", e))?;
         send_stream.finish()
             .map_err(|e| anyhow!("Failed to finish stream: {}", e))?;
@@ -499,13 +501,13 @@ impl IrohCommunicator {
 
     /// 关闭通信器
     pub async fn shutdown(&mut self) -> Result<()> {
-        // 断开所有连接
-        for (node_id, _) in self.connections.clone() {
-            self.disconnect_from_node(&node_id).await?;
+        // 直接 drain 断开所有连接：避免克隆整张 connections 表与二次哈希查找
+        for (node_id, (mut connection, _)) in self.connections.drain() {
+            connection.connected = false;
+            log::info!("🔌 已断开与节点的连接: {} ({})", node_id, connection.remote_addr);
         }
 
-        // 关闭消息通道
-        drop(self.message_sender.clone());
+        // 注：原 `drop(self.message_sender.clone())` 为空操作（原 sender 仍存活），已移除。
 
         log::info!("🔌 Iroh通信器已关闭");
         Ok(())

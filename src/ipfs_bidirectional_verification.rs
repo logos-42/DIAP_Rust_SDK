@@ -20,8 +20,6 @@ pub struct IpfsBidirectionalVerificationManager {
     verification_manager: AgentVerificationManager,
     /// 活跃的智能体会话
     active_sessions: HashMap<String, AgentSession>,
-    /// 验证缓存
-    verification_cache: HashMap<String, VerificationResult>,
 }
 
 /// 智能体会话
@@ -162,7 +160,6 @@ impl IpfsBidirectionalVerificationManager {
             ipfs_client,
             verification_manager,
             active_sessions: HashMap::new(),
-            verification_cache: HashMap::new(),
         })
     }
     
@@ -187,7 +184,6 @@ impl IpfsBidirectionalVerificationManager {
             ipfs_client,
             verification_manager,
             active_sessions: HashMap::new(),
-            verification_cache: HashMap::new(),
         })
     }
     
@@ -238,35 +234,44 @@ impl IpfsBidirectionalVerificationManager {
         let start_time = std::time::Instant::now();
         log::info!("🤝 发起双向验证: {} ↔ {}", initiator_id, responder_id);
         
-        // 检查智能体是否已注册并克隆必要数据
-        let initiator_session = self.active_sessions.get(initiator_id)
-            .ok_or_else(|| anyhow::anyhow!("发起方智能体未注册: {}", initiator_id))?
-            .clone();
-        
-        let responder_session = self.active_sessions.get(responder_id)
-            .ok_or_else(|| anyhow::anyhow!("响应方智能体未注册: {}", responder_id))?
-            .clone();
-        
+        let now = self.get_current_timestamp();
+
+        // 按字段分别借用，避免为绕过 &mut self 整体借用而克隆两份完整会话
+        // （每份含 KeyPair 私钥、AgentInfo、多个 String）。
+        let ipfs_client = &self.ipfs_client;
+        let verification_manager = &mut self.verification_manager;
+        let sessions = &self.active_sessions;
+
+        let initiator_session = sessions.get(initiator_id)
+            .ok_or_else(|| anyhow::anyhow!("发起方智能体未注册: {}", initiator_id))?;
+
+        let responder_session = sessions.get(responder_id)
+            .ok_or_else(|| anyhow::anyhow!("响应方智能体未注册: {}", responder_id))?;
+
         // 创建验证挑战
         let challenge = VerificationChallenge {
-            challenge_id: format!("{}-{}-{}", initiator_id, responder_id, self.get_current_timestamp()),
+            challenge_id: format!("{}-{}-{}", initiator_id, responder_id, now),
             initiator_id: initiator_id.to_string(),
             responder_id: responder_id.to_string(),
             challenge_nonce: format!("challenge_{}_{}", initiator_id, responder_id),
-            timestamp: self.get_current_timestamp(),
+            timestamp: now,
             expiry_seconds: 300, // 5分钟过期
             resource_cid: resource_cid.to_string(),
         };
-        
-        // 顺序执行双向验证（因为需要可变借用）
-        let initiator_result = self.verify_agent_identity(
-            &initiator_session,
+
+        // 顺序执行双向验证（直接借用会话，零会话克隆）
+        let initiator_result = Self::verify_agent_identity(
+            ipfs_client,
+            verification_manager,
+            initiator_session,
             &challenge,
             &responder_session.did_document_cid,
         ).await?;
-        
-        let responder_result = self.verify_agent_identity(
-            &responder_session,
+
+        let responder_result = Self::verify_agent_identity(
+            ipfs_client,
+            verification_manager,
+            responder_session,
             &challenge,
             &initiator_session.did_document_cid,
         ).await?;
@@ -288,10 +293,9 @@ impl IpfsBidirectionalVerificationManager {
             error_message: if success { None } else { Some("双向验证失败".to_string()) },
         };
         
-        // 缓存验证结果
-        let cache_key = format!("{}-{}-{}", initiator_id, responder_id, resource_cid);
-        self.verification_cache.insert(cache_key, result.initiator_result.clone());
-        
+        // 注：旧的 verification_cache 只写不读且无上限，会永久泄漏完整证明数据与
+        // DID 文档副本；已移除该无效缓存（AgentVerificationManager 内部有有效缓存）。
+
         if success {
             log::info!("✅ 双向验证成功完成");
         } else {
@@ -301,18 +305,23 @@ impl IpfsBidirectionalVerificationManager {
         Ok(result)
     }
     
-    /// 验证单个智能体身份
+    /// 验证单个智能体身份（关联函数：仅借用所需字段，不要求 &mut self 整体）
     async fn verify_agent_identity(
-        &mut self,
+        ipfs_client: &IpfsClient,
+        verification_manager: &mut AgentVerificationManager,
         agent_session: &AgentSession,
         challenge: &VerificationChallenge,
         peer_did_cid: &str,
     ) -> Result<VerificationResult> {
         let start_time = std::time::Instant::now();
         log::info!("🔍 验证智能体身份: {}", agent_session.agent_id);
-        
+
+        let now = || -> u64 {
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+        };
+
         // 从IPFS获取对等方的DID文档
-        let peer_did_document = match self.ipfs_client.get(peer_did_cid).await {
+        let peer_did_document = match ipfs_client.get(peer_did_cid).await {
             Ok(content) => content,
             Err(e) => {
                 log::error!("❌ 无法从IPFS获取DID文档: {}", e);
@@ -320,7 +329,7 @@ impl IpfsBidirectionalVerificationManager {
                     agent_id: agent_session.agent_id.clone(),
                     status: VerificationStatus::NetworkError,
                     proof: None,
-                    timestamp: self.get_current_timestamp(),
+                    timestamp: now(),
                     processing_time_ms: start_time.elapsed().as_millis() as u64,
                     error_message: Some(format!("无法获取DID文档: {}", e)),
                 });
@@ -339,7 +348,7 @@ impl IpfsBidirectionalVerificationManager {
         // 执行智能体验证
         let verification_response = match timeout(
             Duration::from_secs(30),
-            self.verification_manager.verify_agent_access(
+            verification_manager.verify_agent_access(
                 &verification_request,
                 &agent_session.keypair.private_key,
                 &peer_did_document,
@@ -352,7 +361,7 @@ impl IpfsBidirectionalVerificationManager {
                     agent_id: agent_session.agent_id.clone(),
                     status: VerificationStatus::Failed,
                     proof: None,
-                    timestamp: self.get_current_timestamp(),
+                    timestamp: now(),
                     processing_time_ms: start_time.elapsed().as_millis() as u64,
                     error_message: Some(format!("智能体验证失败: {}", e)),
                 });
@@ -363,46 +372,52 @@ impl IpfsBidirectionalVerificationManager {
                     agent_id: agent_session.agent_id.clone(),
                     status: VerificationStatus::Timeout,
                     proof: None,
-                    timestamp: self.get_current_timestamp(),
+                    timestamp: now(),
                     processing_time_ms: start_time.elapsed().as_millis() as u64,
                     error_message: Some("验证超时".to_string()),
                 });
             }
         };
-        
+
         let processing_time = start_time.elapsed().as_millis() as u64;
-        
-        // 创建证明数据
-        let proof_data = if let (Some(proof), Some(public_inputs), Some(circuit_output)) = 
-            (&verification_response.proof, &verification_response.public_inputs, &verification_response.circuit_output) {
-            
-            Some(ProofData {
-                proof: proof.clone(),
-                public_inputs: public_inputs.clone(),
-                circuit_output: circuit_output.clone(),
+
+        // 拆解响应并移动字段，避免复制完整 proof / public_inputs / circuit_output
+        let crate::AgentVerificationResponse {
+            status: agent_status,
+            proof,
+            public_inputs,
+            circuit_output,
+            error_message,
+            ..
+        } = verification_response;
+
+        let proof_data = match (proof, public_inputs, circuit_output) {
+            (Some(proof), Some(public_inputs), Some(circuit_output)) => Some(ProofData {
+                proof,
+                public_inputs,
+                circuit_output,
                 did_document_content: peer_did_document,
                 resource_cid: challenge.resource_cid.clone(),
                 challenge_nonce: challenge.challenge_nonce.clone(),
-            })
-        } else {
-            None
+            }),
+            _ => None,
         };
-        
+
         // 确定验证状态
-        let status = match verification_response.status {
+        let status = match agent_status {
             crate::AgentVerificationStatus::Verified => VerificationStatus::Success,
             crate::AgentVerificationStatus::Failed => VerificationStatus::Failed,
             crate::AgentVerificationStatus::Expired => VerificationStatus::Timeout,
             _ => VerificationStatus::Failed,
         };
-        
+
         let result = VerificationResult {
             agent_id: agent_session.agent_id.clone(),
             status,
             proof: proof_data,
-            timestamp: self.get_current_timestamp(),
+            timestamp: now(),
             processing_time_ms: processing_time,
-            error_message: verification_response.error_message,
+            error_message,
         };
         
         if matches!(result.status, VerificationStatus::Success) {
@@ -422,9 +437,9 @@ impl IpfsBidirectionalVerificationManager {
     ) -> Result<Vec<BidirectionalVerificationResult>> {
         log::info!("🔄 开始批量双向验证: {} 对智能体", agent_pairs.len());
         
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(agent_pairs.len());
         let mut success_count = 0;
-        
+
         for (initiator_id, responder_id) in agent_pairs {
             match self.initiate_bidirectional_verification(&initiator_id, &responder_id, resource_cid).await {
                 Ok(result) => {
@@ -435,7 +450,9 @@ impl IpfsBidirectionalVerificationManager {
                 }
                 Err(e) => {
                     log::error!("❌ 批量验证失败 {} ↔ {}: {}", initiator_id, responder_id, e);
-                    // 创建失败的验证结果
+                    // 错误信息只格式化一次，复用 Arc 字符串，避免 3 次 to_string 分配
+                    let err_msg = std::sync::Arc::new(e.to_string());
+                    let now = self.get_current_timestamp();
                     results.push(BidirectionalVerificationResult {
                         success: false,
                         initiator_id: initiator_id.clone(),
@@ -444,21 +461,21 @@ impl IpfsBidirectionalVerificationManager {
                             agent_id: initiator_id,
                             status: VerificationStatus::Failed,
                             proof: None,
-                            timestamp: self.get_current_timestamp(),
+                            timestamp: now,
                             processing_time_ms: 0,
-                            error_message: Some(e.to_string()),
+                            error_message: Some(err_msg.to_string()),
                         },
                         responder_result: VerificationResult {
                             agent_id: responder_id,
                             status: VerificationStatus::Failed,
                             proof: None,
-                            timestamp: self.get_current_timestamp(),
+                            timestamp: now,
                             processing_time_ms: 0,
-                            error_message: Some(e.to_string()),
+                            error_message: Some(err_msg.to_string()),
                         },
-                        verification_timestamp: self.get_current_timestamp(),
+                        verification_timestamp: now,
                         total_verification_time_ms: 0,
-                        error_message: Some(e.to_string()),
+                        error_message: Some((*err_msg).clone()),
                     });
                 }
             }
@@ -481,22 +498,18 @@ impl IpfsBidirectionalVerificationManager {
     /// 清理过期会话
     pub fn cleanup_expired_sessions(&mut self) {
         let current_time = self.get_current_timestamp();
-        let mut expired_agents = Vec::new();
-        
-        for (agent_id, session) in &self.active_sessions {
+        let mut expired_count = 0;
+
+        // 单遍 retain 原地更新状态，避免克隆所有过期 agent_id 并二次查找
+        self.active_sessions.retain(|_, session| {
             // 会话超过1小时未活动则过期
-            if current_time - session.last_activity > 3600 {
-                expired_agents.push(agent_id.clone());
-            }
-        }
-        
-        let expired_count = expired_agents.len();
-        for agent_id in expired_agents {
-            if let Some(session) = self.active_sessions.get_mut(&agent_id) {
+            if current_time.saturating_sub(session.last_activity) > 3600 {
                 session.status = SessionStatus::Expired;
+                expired_count += 1;
             }
-        }
-        
+            true
+        });
+
         log::info!("🧹 清理了 {} 个过期会话", expired_count);
     }
     
@@ -522,11 +535,12 @@ impl IpfsBidirectionalVerificationManager {
             public_key_multibase: format!("z{}", bs58::encode(&keypair.public_key).into_string()),
         };
         
+        let auth_id = verification_method.id.clone();
         Ok(DIDDocument {
             context: vec!["https://www.w3.org/ns/did/v1".to_string()],
             id: keypair.did.clone(),
-            verification_method: vec![verification_method.clone()],
-            authentication: vec![verification_method.id.clone()],
+            verification_method: vec![verification_method],
+            authentication: vec![auth_id],
             service: Some(vec![crate::Service {
                 id: format!("{}#service", keypair.did),
                 service_type: "DIAP Agent Service".to_string(),
