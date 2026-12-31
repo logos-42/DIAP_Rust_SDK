@@ -365,7 +365,11 @@ class IrohGossipTransport(BaseTransport):
         if lock is None:
             lock = self._peer_registration_lock = asyncio.Lock()
         async with lock:
-            await self._net.add_node_addr(node_addr)
+            try:
+                await asyncio.wait_for(self._net.add_node_addr(node_addr), timeout=5.0)
+            except asyncio.TimeoutError:
+                logger.warning("DIAP connect_peer timed out registering %s", peer.node_id[:12])
+                return False
             known = peer.node_id in self._peers
             self._peers[peer.node_id] = peer
             if not known:
