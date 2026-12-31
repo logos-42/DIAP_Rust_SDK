@@ -111,26 +111,66 @@ impl IdentityManager {
         keypair: &KeyPair,
         libp2p_peer_id: &PeerId,
     ) -> Result<IdentityRegistration> {
+        self.register_identity_internal(agent_info, keypair, libp2p_peer_id, None)
+            .await
+    }
+
+    /// 📝 注册身份并绑定手机号
+    ///
+    /// 手机号会先解析、校验并规范化为 E.164，然后作为 `phone` 服务写入 DID 文档；
+    /// 绑定关系随 DID 文档（及 CID）被 IPFS 固定，并由现有的 ZKP 覆盖。
+    ///
+    /// `default_region` 用于解析不含国际区号的号码（如 `"CN"`）；输入含 `+` 时忽略。
+    pub async fn register_identity_with_phone(
+        &self,
+        agent_info: &AgentInfo,
+        keypair: &KeyPair,
+        libp2p_peer_id: &PeerId,
+        phone_number: &str,
+        default_region: Option<&str>,
+    ) -> Result<IdentityRegistration> {
+        let normalized = crate::phone::normalize_phone_number(phone_number, default_region)
+            .map_err(|e| anyhow::anyhow!("手机号校验失败: {e}"))?;
+        self.register_identity_internal(agent_info, keypair, libp2p_peer_id, Some(&normalized))
+            .await
+    }
+
+    async fn register_identity_internal(
+        &self,
+        agent_info: &AgentInfo,
+        keypair: &KeyPair,
+        libp2p_peer_id: &PeerId,
+        phone: Option<&str>,
+    ) -> Result<IdentityRegistration> {
         log::info!("🚀 开始身份注册流程（ZKP版本）");
         log::info!("  智能体: {}", agent_info.name);
         log::info!("  DID: {}", keypair.did);
         log::info!("  PeerID: {}", libp2p_peer_id);
-        
+        if let Some(phone) = phone {
+            log::info!("  手机号: {}", phone);
+        }
+
         // 步骤1: 创建DID构建器并添加服务端点
         let mut builder = DIDBuilder::new(self.ipfs_client.clone());
-        
+
         for service in &agent_info.services {
             builder.add_service(&service.service_type, service.endpoint.clone());
         }
-        
+
+        if let Some(phone) = phone {
+            builder.add_phone_service(phone);
+        }
+
         // 步骤2: 创建并发布DID文档（单次上传）
-        let publish_result = builder.create_and_publish(keypair, libp2p_peer_id).await
+        let publish_result = builder
+            .create_and_publish(keypair, libp2p_peer_id)
+            .await
             .context("DID发布失败")?;
-        
+
         log::info!("✅ 身份注册成功");
         log::info!("  DID: {}", publish_result.did);
         log::info!("  CID: {}", publish_result.cid);
-        
+
         Ok(IdentityRegistration {
             did: publish_result.did,
             cid: publish_result.cid,
@@ -139,7 +179,7 @@ impl IdentityManager {
             registered_at: chrono::Utc::now().to_rfc3339(),
         })
     }
-    
+
     /// 🔐 生成DID-CID绑定的ZKP证明
     pub fn generate_binding_proof(
         &self,

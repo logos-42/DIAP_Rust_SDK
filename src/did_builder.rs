@@ -115,6 +115,19 @@ impl DIDBuilder {
         self
     }
     
+    /// 添加手机号服务（E.164 格式，写入 DID 文档后随 CID 固定）
+    pub fn add_phone_service(&mut self, phone_number_e164: &str) -> &mut Self {
+        // 避免重复的 phone 服务：同类型只保留最新绑定
+        self.services.retain(|service| service.service_type != "phone");
+        self.add_service(
+            "phone",
+            serde_json::json!({
+                "phoneNumber": phone_number_e164,
+                "scheme": "tel",
+            }),
+        )
+    }
+
     /// 添加PubSub服务端点
     pub fn add_pubsub_service(
         &mut self, 
@@ -451,5 +464,34 @@ mod tests {
         
         println!("✓ DID文档构建测试通过");
         println!("  DID: {}", did_doc.id);
+    }
+
+    #[test]
+    fn test_phone_service_in_did_document() {
+        let keypair = KeyPair::generate().unwrap();
+        let libp2p_keypair = LibP2PKeypair::generate_ed25519();
+        let peer_id = PeerId::from(libp2p_keypair.public());
+
+        let ipfs_client = IpfsClient::new(None, None, None, None, 30);
+        let mut builder = DIDBuilder::new(ipfs_client);
+        builder.add_phone_service("+8613800138000");
+
+        let signing_key = SigningKey::from_bytes(&keypair.private_key);
+        let encrypted_peer_id = encrypt_peer_id(&signing_key, &peer_id).unwrap();
+        let did_doc = builder.build_did_document(&keypair, &encrypted_peer_id).unwrap();
+
+        let phone_service = did_doc
+            .service
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|service| service.service_type == "phone")
+            .expect("DID 文档应包含 phone 服务");
+
+        assert_eq!(
+            phone_service.service_endpoint.get("phoneNumber").and_then(|v| v.as_str()),
+            Some("+8613800138000")
+        );
+        assert_eq!(phone_service.id, "#phone");
     }
 }

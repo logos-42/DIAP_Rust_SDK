@@ -3,7 +3,6 @@
 // 负责密钥的生成、存储、加载和导出
 
 use ed25519_dalek::{SigningKey, VerifyingKey, Signature, Signer, Verifier};
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use anyhow::{Context, Result};
@@ -61,10 +60,9 @@ pub struct KeyBackup {
 impl KeyPair {
     /// 生成新的密钥对
     pub fn generate() -> Result<Self> {
-        let mut csprng = OsRng;
-        // 生成32字节随机私钥
         let mut secret_bytes = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut csprng, &mut secret_bytes);
+        getrandom::fill(&mut secret_bytes)
+            .map_err(|e| anyhow::anyhow!("生成随机私钥失败: {e}"))?;
         
         let signing_key = SigningKey::from_bytes(&secret_bytes);
         let verifying_key = signing_key.verifying_key();
@@ -250,7 +248,8 @@ impl KeyPair {
 
         // 1. 生成随机salt（16字节, argon2 0.6 API 用 &[u8]）
         let mut salt = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+        getrandom::fill(&mut salt)
+            .map_err(|e| anyhow::anyhow!("生成随机salt失败: {e}"))?;
 
         // 2. 使用Argon2从密码派生32字节密钥
         let mut key = [0u8; 32];
@@ -260,12 +259,13 @@ impl KeyPair {
 
         // 3. 生成随机nonce
         let mut nonce_bytes = [0u8; 12];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        getrandom::fill(&mut nonce_bytes)
+            .map_err(|e| anyhow::anyhow!("生成随机nonce失败: {e}"))?;
+        let nonce = Nonce::try_from(&nonce_bytes[..]).expect("固定12字节nonce");
 
         // 4. 加密数据
         let cipher = Aes256Gcm::new(&key.into());
-        let ciphertext = cipher.encrypt(nonce, data.as_bytes())
+        let ciphertext = cipher.encrypt(&nonce, data.as_bytes())
             .map_err(|e| anyhow::anyhow!("AES-GCM加密失败: {:?}", e))?;
 
         // 5. 组合结果: salt(base64) + ":" + nonce(base64) + ":" + ciphertext(base64)
@@ -307,8 +307,8 @@ impl KeyPair {
 
         // 3. 解密
         let cipher = Aes256Gcm::new(&key.into());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let plaintext = cipher.decrypt(nonce, ciphertext.as_ref())
+        let nonce = Nonce::try_from(&nonce_bytes[..]).expect("固定12字节nonce");
+        let plaintext = cipher.decrypt(&nonce, ciphertext.as_ref())
             .map_err(|e| anyhow::anyhow!("AES-GCM解密失败（密码可能错误）: {:?}", e))?;
 
         Ok(String::from_utf8(plaintext)?)

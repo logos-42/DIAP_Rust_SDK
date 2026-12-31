@@ -123,7 +123,7 @@ impl EmbeddedNoirZKPManager {
         use sha2::{Sha256, Digest};
         let mut hasher = Sha256::new();
         hasher.update(data);
-        format!("{:x}", hasher.finalize())
+        hex::encode(hasher.finalize())
     }
     
     /// 生成证明
@@ -254,7 +254,7 @@ impl EmbeddedNoirZKPManager {
         let mut hasher = Sha256::new();
         hasher.update(public_key_hash.as_bytes());
         hasher.update(nonce_hash.as_bytes());
-        format!("{:x}", hasher.finalize())
+        hex::encode(hasher.finalize())
     }
     
     /// 获取电路元数据
@@ -302,7 +302,7 @@ impl NoirProverInputs {
         hasher.update(self.public_key_hash.as_bytes());
         hasher.update(self.nonce_hash.as_bytes());
         hasher.update(self.expected_output.as_bytes());
-        format!("{:x}", hasher.finalize())
+        hex::encode(hasher.finalize())
     }
     
     /// 序列化公共输入

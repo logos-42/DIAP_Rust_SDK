@@ -34,6 +34,9 @@ pub mod encrypted_peer_id;
 // 统一身份管理
 pub mod identity_manager;
 
+/// 手机号识别与身份绑定
+pub mod phone;
+
 // Nonce管理器（防重放攻击）
 pub mod nonce_manager;
 

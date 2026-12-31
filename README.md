@@ -36,7 +36,7 @@
 
 ```toml
 [dependencies]
-diap-rs-sdk = "0.2.7"
+diap-rs-sdk = "0.3.8"
 tokio = { version = "1.0", features = ["full"] }
 env_logger = "0.10"
 ```
@@ -81,6 +81,38 @@ async fn main() -> Result<()> {
 }
 ```
 
+### 手机号绑定身份
+
+注册智能体时可以绑定手机号。号码会自动解析、校验并规范化为 E.164（`+8613800138000`），
+作为 DID 文档的 `phone` 服务写入，因此绑定关系随 CID 固定，并由现有的 ZKP 覆盖：
+
+```rust
+use diap_rs_sdk::identity_manager::IdentityManager;
+
+// registration.did_document 中会包含 type=phone 的服务端点
+let registration = manager
+    .register_identity_with_phone(
+        &agent_info,
+        &keypair,
+        &peer_id,
+        "+86 13800138000",
+        Some("CN"), // 用于解析不含国际区号的输入；含 + 时忽略
+    )
+    .await?;
+```
+
+也可单独识别/规范化号码（也适用于从文本中提取）：
+
+```rust
+use diap_rs_sdk::phone::{extract_phone_numbers, normalize_phone_number};
+
+let e164 = normalize_phone_number("138-0013-8000", Some("CN"))?;
+let numbers = extract_phone_numbers("联系 13800138000", Some("CN"));
+```
+
+> 隐私提示：手机号会公开写入 DID 文档（网络上可见）。如需隐私，请不要把原始号码
+> 放入公开文档，而应在应用层用加密/代理方式处理。
+
 ### 运行示例
 
 ```bash
@@ -89,6 +121,9 @@ cargo run --example cross_platform_demo
 
 # 智能体认证演示
 cargo run --example complete_auth_demo
+
+# 手机号识别演示（无需网络）
+cargo run --example phone_recognition_demo
 
 # IPFS双向验证演示
 cargo run --example ipfs_bidirectional_verification_demo

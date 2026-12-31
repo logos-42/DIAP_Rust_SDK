@@ -10,7 +10,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce
 };
-use rand::RngCore;
+use rand::Rng;
 
 /// 加密的PeerID（改进版：可解密恢复）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,15 +39,15 @@ pub fn encrypt_peer_id(
     
     // 2. 生成随机nonce (AES-GCM需要12字节)
     let mut nonce_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::try_from(&nonce_bytes[..]).expect("固定12字节nonce");
     
     // 3. 创建AES-GCM加密器
     let cipher = Aes256Gcm::new(&aes_key.into());
     
     // 4. 加密PeerID
     let peer_id_bytes = peer_id.to_bytes();
-    let ciphertext = cipher.encrypt(nonce, peer_id_bytes.as_ref())
+    let ciphertext = cipher.encrypt(&nonce, peer_id_bytes.as_ref())
         .map_err(|e| anyhow::anyhow!("AES-GCM加密失败: {:?}", e))?;
     
     // 5. 对加密数据签名（用于验证完整性）
@@ -112,9 +112,10 @@ pub fn decrypt_peer_id_with_secret(
     
     // 3. 解密
     let cipher = Aes256Gcm::new(&aes_key.into());
-    let nonce = Nonce::from_slice(&encrypted.nonce);
+    let nonce = Nonce::try_from(encrypted.nonce.as_slice())
+        .map_err(|_| anyhow::anyhow!("nonce长度错误（期望12字节）"))?;
     
-    let plaintext = cipher.decrypt(nonce, encrypted.ciphertext.as_ref())
+    let plaintext = cipher.decrypt(&nonce, encrypted.ciphertext.as_ref())
         .map_err(|e| anyhow::anyhow!("AES-GCM解密失败: {:?}", e))?;
     
     // 4. 从字节恢复PeerID
@@ -191,9 +192,9 @@ mod tests {
     #[test]
     fn test_encrypt_and_decrypt_peer_id() {
         // 生成Ed25519密钥对
-        use rand::RngCore;
+        use rand::Rng;
         let mut secret_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut secret_bytes);
+        rand::rng().fill_bytes(&mut secret_bytes);
         let signing_key = SigningKey::from_bytes(&secret_bytes);
         let verifying_key = signing_key.verifying_key();
         
@@ -217,11 +218,11 @@ mod tests {
     
     #[test]
     fn test_decrypt_with_wrong_key() {
-        use rand::RngCore;
+        use rand::Rng;
         let mut secret_bytes1 = [0u8; 32];
         let mut secret_bytes2 = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut secret_bytes1);
-        rand::thread_rng().fill_bytes(&mut secret_bytes2);
+        rand::rng().fill_bytes(&mut secret_bytes1);
+        rand::rng().fill_bytes(&mut secret_bytes2);
         
         let signing_key1 = SigningKey::from_bytes(&secret_bytes1);
         let signing_key2 = SigningKey::from_bytes(&secret_bytes2);
@@ -242,9 +243,9 @@ mod tests {
     
     #[test]
     fn test_encryption_randomness() {
-        use rand::RngCore;
+        use rand::Rng;
         let mut secret_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut secret_bytes);
+        rand::rng().fill_bytes(&mut secret_bytes);
         let signing_key = SigningKey::from_bytes(&secret_bytes);
         
         let libp2p_keypair = Keypair::generate_ed25519();

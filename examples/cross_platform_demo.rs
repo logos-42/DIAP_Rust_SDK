@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
     // 创建匹配的测试数据（确保哈希匹配）
     let public_key_hash = "pk_hash_67890";
     let nonce_hash = "nonce_hash_abcdef";
-    let expected_did_hash = format!("{:x}", Sha256::digest(format!("{}{}", public_key_hash, nonce_hash).as_bytes()));
+    let expected_did_hash = hex::encode(Sha256::digest(format!("{}{}", public_key_hash, nonce_hash).as_bytes()));
     
     let inputs = diap_rs_sdk::noir_universal::NoirProverInputs {
         expected_did_hash,
