@@ -9,6 +9,9 @@ Cargo.lock
 *.swp
 *.swo
 
+# WorkBuddy local project data
+.workbuddy/
+
 # OS files
 .DS_Store
 Thumbs.db
