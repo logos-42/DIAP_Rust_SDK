@@ -34,19 +34,57 @@ fn peer_id() -> PeerId {
 
 /// 启动一个极简 IPFS HTTP API mock：POST /api/v0/add 计算真实 CIDv1(sha256,raw) 并保存内容，
 /// GET /api/v0/cat?arg=<cid> 返回原文。
-async fn start_mock_ipfs() -> (String, Arc<DashMap<String, String>>, tokio::task::JoinHandle<()>) {
-    let store = Arc::new(DashMap::new());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let store_clone = Arc::clone(&store);
+/// 独立运行时上的 mock IPFS 服务句柄，避免与同步 DID 文档反查共用运行时导致死锁。
+struct MockServerHandle {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let store = Arc::clone(&store_clone);
-            tokio::spawn(async move {
+impl MockServerHandle {
+    fn abort(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for MockServerHandle {
+    fn drop(&mut self) {
+        self.abort();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn start_mock_ipfs() -> (String, Arc<DashMap<String, String>>, MockServerHandle) {
+    let store = Arc::new(DashMap::new());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+    let store_clone = Arc::clone(&store);
+    let stop_clone = Arc::clone(&stop);
+
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _ = addr_tx.send(addr);
+            loop {
+                if stop_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(Ok((mut stream, _))) = tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    listener.accept(),
+                )
+                .await
+                else {
+                    continue;
+                };
+                let store = Arc::clone(&store_clone);
+                tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 8192];
                 let header_end = loop {
@@ -130,11 +168,13 @@ async fn start_mock_ipfs() -> (String, Arc<DashMap<String, String>>, tokio::task
                     resp_body.len()
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
-            });
-        }
+                });
+            }
+        });
     });
+    let addr = addr_rx.await.unwrap();
 
-    (format!("http://{addr}"), store, handle)
+    (format!("http://{addr}"), store, MockServerHandle { stop, thread: Some(thread) })
 }
 
 fn make_manager(
@@ -437,5 +477,77 @@ async fn e2e_memory_index_and_repeated_registration_conflict() {
         PhoneAuthError::AlreadyBound(phone.into())
     );
     assert_eq!(index.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_replaced_phone_falls_back_to_did_document() {
+    let (api_url, _store, server) = start_mock_ipfs().await;
+    let index = Arc::new(FilePhoneIndex::open(
+        std::env::temp_dir().join(format!("diap_phone_fallback_{}.json", uuid::Uuid::new_v4())),
+    )
+    .unwrap());
+    let sender = Arc::new(MemoryOtpSender::new());
+    let mgr = make_manager(
+        api_url.clone(),
+        Arc::clone(&index) as Arc<dyn PhoneIndex>,
+        Arc::clone(&sender) as Arc<dyn OtpSender>,
+    );
+
+    let kp = KeyPair::generate().unwrap();
+    let phone_old = "+8613800138000";
+    let phone_new = "+8613912345678";
+    let phone_final = "+8613612345678";
+
+    // 1. 注册旧号，公开 DID 文档包含旧号
+    let code = request_code(&mgr, &sender, phone_old, OtpPurpose::Register).await;
+    let registered = mgr
+        .register_with_otp(&agent_info("fallback"), &kp, &peer_id(), phone_old, None, &code)
+        .await
+        .unwrap();
+
+    // 2. 仅换索引，不重发 DID 文档
+    let code = request_code(&mgr, &sender, phone_new, OtpPurpose::Register).await;
+    mgr.replace_phone_with_otp(&kp, phone_old, phone_new, None, &code)
+        .unwrap();
+    assert!(index.get(phone_old).unwrap().is_none());
+
+    // 3. 旧号经公开 DID 文档反查兜底，OTP 与签名挑战登录均成功
+    let code = request_code(&mgr, &sender, phone_old, OtpPurpose::LoginOrRecover).await;
+    let session = mgr.login_with_otp(phone_old, None, &code).unwrap();
+    assert_eq!(session.did, kp.did);
+    assert_eq!(session.cid, registered.registration.cid);
+
+    let challenge = mgr.issue_login_challenge(phone_old, None).unwrap();
+    let sig = sign_login_challenge(&challenge, &kp).unwrap();
+    let session = mgr
+        .verify_login_challenge(&challenge.challenge_id, &sig, &kp.public_key)
+        .unwrap();
+    assert_eq!(session.did, kp.did);
+
+    // 4. 重发 DID 文档移除旧号后，兜底反查自然拒绝旧号登录
+    let code = request_code(&mgr, &sender, phone_final, OtpPurpose::Register).await;
+    mgr.replace_phone_and_republish_with_otp(
+        &agent_info("fallback"),
+        &kp,
+        &peer_id(),
+        phone_new,
+        phone_final,
+        None,
+        &code,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mgr.request_otp(phone_old, None, OtpPurpose::LoginOrRecover)
+            .unwrap_err(),
+        PhoneAuthError::NotFound(phone_old.into())
+    );
+    assert_eq!(
+        mgr.issue_login_challenge(phone_old, None).unwrap_err(),
+        PhoneAuthError::NotFound(phone_old.into())
+    );
+
+    let _ = std::fs::remove_file(index.path());
     server.abort();
 }

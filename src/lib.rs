@@ -237,6 +237,8 @@ pub use phone_auth::{
     OtpPurpose,
     OtpRequest,
     MemoryOtpSender,
+    DidDocumentResolver,
+    IpfsDidDocumentResolver,
     LoginChallenge,
     LoginMethod,
     LoginSession,

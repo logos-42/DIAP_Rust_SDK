@@ -12,6 +12,7 @@
 //! 验证码下发通过 [`OtpSender`] 抽象；内置 [`MemoryOtpSender`] 仅用于测试/本地开发，
 //! 生产环境应实现真实短信网关。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,9 @@ use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::did_builder::{get_did_document_from_cid, DIDDocument};
 use crate::identity_manager::{AgentInfo, IdentityManager, IdentityRegistration};
+use crate::ipfs_client::IpfsClient;
 use crate::key_manager::KeyPair;
 use crate::phone::normalize_phone_number;
 use crate::phone_index::{
@@ -119,6 +122,68 @@ impl OtpSender for MemoryOtpSender {
     }
 }
 
+/// 公开 DID 文档解析器（换绑旧号兜底反查用）。
+///
+/// 实现方可从 IPFS/网关/本地缓存读取指定 CID 的 DID 文档；
+/// 只有文档中 `service[type=phone].serviceEndpoint.phoneNumber` 仍包含该号码时，
+/// 旧号才允许通过兜底路径登录。
+pub trait DidDocumentResolver: Send + Sync {
+    fn resolve(&self, cid: &str) -> Result<DIDDocument, String>;
+}
+
+/// 基于 IPFS 客户端的 DID 文档解析器。
+///
+/// 首次兜底解析时懒创建一个专用单线程 Tokio 运行时，因此可在同步 API 与
+/// Tokio 异步上下文中使用，不干扰调用方运行时。
+pub struct IpfsDidDocumentResolver {
+    ipfs_client: IpfsClient,
+    runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
+}
+
+impl IpfsDidDocumentResolver {
+    pub fn new(ipfs_client: IpfsClient) -> Self {
+        Self {
+            ipfs_client,
+            runtime: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for IpfsDidDocumentResolver {
+    fn drop(&mut self) {
+        // 异步上下文中不允许同步 drop Tokio Runtime，使用非阻塞关闭
+        if let Ok(mut guard) = self.runtime.lock() {
+            if let Some(runtime) = guard.take() {
+                runtime.shutdown_background();
+            }
+        }
+    }
+}
+
+impl DidDocumentResolver for IpfsDidDocumentResolver {
+    fn resolve(&self, cid: &str) -> Result<DIDDocument, String> {
+        let mut guard = self.runtime.lock().expect("DID 文档反查运行时锁已损坏");
+        let runtime = guard.get_or_insert_with(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("无法创建 DID 文档反查运行时")
+        });
+        // 在独立线程中 block_on，避免在 Tokio 异步上下文内触发 runtime 嵌套限制
+        let ipfs_client = &self.ipfs_client;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    runtime.block_on(get_did_document_from_cid(ipfs_client, cid))
+                })
+                .join()
+                .expect("DID 文档反查线程异常")
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
 /// 手机号账号策略配置。
 #[derive(Debug, Clone)]
 pub struct PhoneAccountConfig {
@@ -130,6 +195,8 @@ pub struct PhoneAccountConfig {
     pub otp_max_attempts: u32,
     /// 登录挑战有效期（秒），默认 300。
     pub challenge_ttl_secs: u64,
+    /// 换绑旧号 DID 文档反查兜底的最大重试轮数（默认 2）。
+    pub document_fallback_retries: u32,
 }
 
 impl Default for PhoneAccountConfig {
@@ -139,6 +206,7 @@ impl Default for PhoneAccountConfig {
             otp_resend_cooldown_secs: 60,
             otp_max_attempts: 5,
             challenge_ttl_secs: 300,
+            document_fallback_retries: 2,
         }
     }
 }
@@ -200,6 +268,29 @@ struct OtpRecord {
 struct ChallengeRecord {
     challenge: LoginChallenge,
     public_key_hex: String,
+}
+
+/// 换绑旧号的文档反查线索（仅公开信息，不含私钥；不含旧 CID 以避免旧文档永久有效）。
+#[derive(Debug, Clone)]
+struct ReplacedPhoneHint {
+    did: String,
+    public_key_hex: String,
+}
+
+/// 检查公开 DID 文档是否仍声明了指定 E.164 手机号。
+fn did_document_contains_phone(doc: &DIDDocument, phone_e164: &str) -> bool {
+    doc.service.as_ref().is_some_and(|services| {
+        services.iter().any(|service| {
+            service.service_type == "phone"
+                && service
+                    .service_endpoint
+                    .get("phoneNumber")
+                    .and_then(|value| value.as_str())
+                    .and_then(|phone| normalize_phone_number(phone, None).ok())
+                    .as_deref()
+                    == Some(phone_e164)
+        })
+    })
 }
 
 fn now_secs() -> u64 {
@@ -272,18 +363,27 @@ pub struct PhoneAccountManager {
     config: PhoneAccountConfig,
     otp_codes: DashMap<String, OtpRecord>,
     challenges: DashMap<String, ChallengeRecord>,
+    /// 换绑旧号的文档反查线索：phone_e164 -> ReplacedPhoneHint
+    replaced_phones: DashMap<String, ReplacedPhoneHint>,
+    /// 公开 DID 文档解析器；为空时不做文档反查兜底
+    document_resolver: Option<Arc<dyn DidDocumentResolver>>,
 }
 
 impl PhoneAccountManager {
     /// 创建账号管理器。
     ///
-    /// `identity_manager` 为 `None` 时仅支持索引绑定、登录与换绑，不支持发布 DID 文档。
+    /// `identity_manager` 为 `None` 时仅支持索引绑定、登录与换绑，不支持发布 DID 文档；
+    /// 若配置了 `identity_manager`，换绑旧号登录会自动以其 IPFS 客户端反查公开 DID 文档兜底。
     pub fn new(
         index: Arc<dyn PhoneIndex>,
         otp_sender: Arc<dyn OtpSender>,
         identity_manager: Option<Arc<IdentityManager>>,
         config: PhoneAccountConfig,
     ) -> Self {
+        let document_resolver = identity_manager.as_ref().map(|im| {
+            Arc::new(IpfsDidDocumentResolver::new(im.ipfs_client().clone()))
+                as Arc<dyn DidDocumentResolver>
+        });
         Self {
             index,
             otp_sender,
@@ -291,6 +391,8 @@ impl PhoneAccountManager {
             config,
             otp_codes: DashMap::new(),
             challenges: DashMap::new(),
+            replaced_phones: DashMap::new(),
+            document_resolver,
         }
     }
 
@@ -303,9 +405,78 @@ impl PhoneAccountManager {
         Self::new(index, otp_sender, identity_manager, PhoneAccountConfig::default())
     }
 
+    /// 覆盖公开 DID 文档解析器（如接入本地缓存或自定义网关）。
+    pub fn with_document_resolver(mut self, resolver: Arc<dyn DidDocumentResolver>) -> Self {
+        self.document_resolver = Some(resolver);
+        self
+    }
+
     /// 底层手机号索引。
     pub fn index(&self) -> &dyn PhoneIndex {
         self.index.as_ref()
+    }
+
+    /// 解析手机号当前有效绑定。
+    ///
+    /// 先查主索引（正常路径零额外开销）；未命中且该号码属于换绑旧号时，
+    /// 通过当前 DID 名下的公开 DID 文档反查兜底并做有界重试：
+    /// 仅当文档仍声明该手机号时才返回绑定，文档重发移除旧号后自然失效。
+    fn resolve_login_binding(&self, phone_e164: &str) -> Result<PhoneBinding, PhoneAuthError> {
+        if let Some(binding) = self.index.get(phone_e164)? {
+            return Ok(binding);
+        }
+        let hint = match self.replaced_phones.get(phone_e164) {
+            Some(entry) => entry.clone(),
+            None => return Err(PhoneAuthError::NotFound(phone_e164.to_string())),
+        };
+        let Some(resolver) = self.document_resolver.as_ref() else {
+            return Err(PhoneAuthError::NotFound(phone_e164.to_string()));
+        };
+        // 只反查当前 DID 名下索引所指向的文档；绝不使用旧 CID（IPFS 内容不可变，旧文档会永久含旧号）
+        let cids: Vec<String> = self
+            .index
+            .get_by_did(&hint.did)?
+            .into_iter()
+            .map(|binding| binding.cid)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if cids.is_empty() {
+            return Err(PhoneAuthError::NotFound(phone_e164.to_string()));
+        }
+
+        let attempts = self.config.document_fallback_retries.max(1);
+        let mut last_error = String::new();
+        let mut resolved_doc = false;
+        for _ in 0..attempts {
+            for cid in &cids {
+                match resolver.resolve(cid) {
+                    Ok(doc) => {
+                        resolved_doc = true;
+                        if doc.id == hint.did && did_document_contains_phone(&doc, phone_e164) {
+                            let now = Utc::now().to_rfc3339();
+                            return Ok(PhoneBinding {
+                                phone_e164: phone_e164.to_string(),
+                                did: hint.did.clone(),
+                                cid: cid.clone(),
+                                public_key_hex: hint.public_key_hex.clone(),
+                                bound_at: now.clone(),
+                                updated_at: now,
+                                recovery_count: 0,
+                            });
+                        }
+                    }
+                    Err(err) => last_error = err,
+                }
+            }
+        }
+        if resolved_doc {
+            Err(PhoneAuthError::NotFound(phone_e164.to_string()))
+        } else {
+            Err(PhoneAuthError::Index(format!(
+                "换绑旧号 DID 文档反查失败: {last_error}"
+            )))
+        }
     }
 
     /// 请求验证码；`default_region` 用于解析不含国际区号的输入（如 `"CN"`）。
@@ -325,9 +496,8 @@ impl PhoneAccountManager {
                 }
             }
             OtpPurpose::LoginOrRecover => {
-                if self.index.get(&phone_e164)?.is_none() {
-                    return Err(PhoneAuthError::NotFound(phone_e164));
-                }
+                // 允许换绑旧号在公开 DID 文档仍声明该号码时请求登录验证码
+                self.resolve_login_binding(&phone_e164)?;
             }
         }
 
@@ -445,10 +615,12 @@ impl PhoneAccountManager {
             .map_err(|e| PhoneAuthError::InvalidPhone(e.to_string()))?;
         let binding = PhoneBinding::new(key.clone(), keypair.did.clone(), cid.to_string(), hex::encode(keypair.public_key));
         self.index.bind(binding.clone())?;
+        // 号码已被主索引重新绑定，清除旧的换绑兜底线索
+        self.replaced_phones.remove(&key);
         Ok(binding)
     }
 
-    /// A：OTP 登录 —— 校验验证码并通过索引反查 DID/CID。
+    /// A：OTP 登录 —— 校验验证码并通过索引反查 DID/CID（换绑旧号可走 DID 文档反查兜底）。
     pub fn login_with_otp(
         &self,
         phone_input: &str,
@@ -458,7 +630,7 @@ impl PhoneAccountManager {
         let phone_e164 = normalize_phone_number(phone_input, default_region)
             .map_err(|e| PhoneAuthError::InvalidPhone(e.to_string()))?;
         self.verify_otp_e164(&phone_e164, otp)?;
-        let binding = self.index.get(&phone_e164)?.ok_or_else(|| PhoneAuthError::NotFound(phone_e164.clone()))?;
+        let binding = self.resolve_login_binding(&phone_e164)?;
         Ok(LoginSession {
             phone_e164,
             did: binding.did,
@@ -598,13 +770,22 @@ impl PhoneAccountManager {
             return Err(PhoneAuthError::DidMismatch);
         }
 
+        let pubkey_hex = hex::encode(keypair.public_key);
         let binding = self.index.replace_phone(
             &old_e164,
             &new_e164,
             &keypair.did,
             &old_binding.cid,
-            &hex::encode(keypair.public_key),
+            &pubkey_hex,
         )?;
+        // 记录旧号反查线索：若公开 DID 文档仍含旧号，旧号登录可兜底通过
+        self.replaced_phones.insert(
+            old_e164,
+            ReplacedPhoneHint {
+                did: keypair.did.clone(),
+                public_key_hex: pubkey_hex,
+            },
+        );
         Ok(binding)
     }
 
@@ -664,6 +845,14 @@ impl PhoneAccountManager {
             &registration.cid,
             &pubkey_hex,
         )?;
+        // 记录旧号线索；新文档不含旧号，后续文档反查会拒绝旧号登录
+        self.replaced_phones.insert(
+            old_e164,
+            ReplacedPhoneHint {
+                did: keypair.did.clone(),
+                public_key_hex: pubkey_hex.clone(),
+            },
+        );
         // 同步其余手机号的 CID 到新发布的 DID 文档
         for other in self.index.get_by_did(&keypair.did)? {
             if other.phone_e164 != new_e164 {
@@ -682,6 +871,7 @@ impl PhoneAccountManager {
     }
 
     /// B：签发一次性签名挑战；手机号未绑定时返回 [`PhoneAuthError::NotFound`]。
+    /// 换绑旧号若在公开 DID 文档中仍存在，可经文档反查兜底签发挑战。
     pub fn issue_login_challenge(
         &self,
         phone_input: &str,
@@ -689,7 +879,7 @@ impl PhoneAccountManager {
     ) -> Result<LoginChallenge, PhoneAuthError> {
         let phone_e164 = normalize_phone_number(phone_input, default_region)
             .map_err(|e| PhoneAuthError::InvalidPhone(e.to_string()))?;
-        let binding = self.index.get(&phone_e164)?.ok_or_else(|| PhoneAuthError::NotFound(phone_e164.clone()))?;
+        let binding = self.resolve_login_binding(&phone_e164)?;
 
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce).expect("OS randomness unavailable");
@@ -734,10 +924,7 @@ impl PhoneAccountManager {
             return Err(PhoneAuthError::SignatureInvalid);
         }
 
-        let binding = self
-            .index
-            .get(&challenge.phone_e164)?
-            .ok_or_else(|| PhoneAuthError::NotFound(challenge.phone_e164.clone()))?;
+        let binding = self.resolve_login_binding(&challenge.phone_e164)?;
         if binding.did != challenge.did || binding.public_key_hex != record.public_key_hex {
             return Err(PhoneAuthError::DidMismatch);
         }
@@ -824,6 +1011,72 @@ mod tests {
                 hex::encode(keypair.public_key),
             ))
             .unwrap();
+    }
+
+    struct MockResolver {
+        calls: std::sync::atomic::AtomicUsize,
+        fail_times: usize,
+        doc: DIDDocument,
+    }
+
+    impl DidDocumentResolver for MockResolver {
+        fn resolve(&self, _cid: &str) -> Result<DIDDocument, String> {
+            let n = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if n <= self.fail_times {
+                return Err("transient ipfs error".into());
+            }
+            Ok(self.doc.clone())
+        }
+    }
+
+    fn doc_with_phones(did: &str, phones: &[&str]) -> DIDDocument {
+        use crate::did_builder::Service;
+        DIDDocument {
+            context: vec![],
+            id: did.to_string(),
+            verification_method: vec![],
+            authentication: vec![],
+            service: Some(
+                phones
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, phone)| Service {
+                        id: format!("#phone-{}", idx + 1),
+                        service_type: "phone".to_string(),
+                        service_endpoint: serde_json::json!({
+                            "phoneNumber": phone,
+                            "scheme": "tel",
+                        }),
+                        pubsub_topics: None,
+                        network_addresses: None,
+                    })
+                    .collect(),
+            ),
+            created: String::new(),
+        }
+    }
+
+    fn manager_with_resolver(
+        resolver: Arc<dyn DidDocumentResolver>,
+    ) -> (Arc<PhoneAccountManager>, Arc<MemoryOtpSender>, Arc<MemoryPhoneIndex>) {
+        let index = Arc::new(MemoryPhoneIndex::new());
+        let sender = Arc::new(MemoryOtpSender::new());
+        let mgr = Arc::new(
+            PhoneAccountManager::new(
+                Arc::clone(&index) as Arc<dyn PhoneIndex>,
+                Arc::clone(&sender) as Arc<dyn OtpSender>,
+                None,
+                PhoneAccountConfig {
+                    otp_resend_cooldown_secs: 0,
+                    ..Default::default()
+                },
+            )
+            .with_document_resolver(resolver),
+        );
+        (mgr, sender, index)
     }
 
     #[test]
@@ -1130,5 +1383,104 @@ mod tests {
             },
         );
         assert_eq!(mgr.cleanup_expired(), 1);
+    }
+
+    #[test]
+    fn replaced_phone_falls_back_to_did_document_and_retries() {
+        let kp = KeyPair::generate().unwrap();
+        let old_phone = "+8613800138000";
+        let new_phone = "+8613912345678";
+        // 公开 DID 文档仍声明旧号（仅索引换绑，未重发文档）
+        let resolver = Arc::new(MockResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_times: 1, // 首次拉取瞬态失败，触发兜底重试
+            doc: doc_with_phones(&kp.did, &[old_phone, new_phone]),
+        });
+        let (mgr, sender, index) = manager_with_resolver(
+            Arc::clone(&resolver) as Arc<dyn DidDocumentResolver>
+        );
+        preset_binding(&index, old_phone, &kp);
+
+        let req = mgr
+            .request_otp(new_phone, None, OtpPurpose::Register)
+            .unwrap();
+        let code = sender.take_code(&req.phone_e164).unwrap();
+        mgr.replace_phone_with_otp(&kp, old_phone, new_phone, None, &code)
+            .unwrap();
+        assert!(index.get(old_phone).unwrap().is_none());
+
+        // 旧号仍可请求 OTP 并登录（经过 1 次瞬态失败后重试成功）
+        let req = mgr
+            .request_otp(old_phone, None, OtpPurpose::LoginOrRecover)
+            .unwrap();
+        assert!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        let code = sender.take_code(&req.phone_e164).unwrap();
+        let session = mgr.login_with_otp(old_phone, None, &code).unwrap();
+        assert_eq!(session.did, kp.did);
+        assert_eq!(session.method, LoginMethod::Otp);
+
+        // 旧号签名挑战登录同样走文档反查兜底
+        let challenge = mgr.issue_login_challenge(old_phone, None).unwrap();
+        let sig = sign_login_challenge(&challenge, &kp).unwrap();
+        let session = mgr
+            .verify_login_challenge(&challenge.challenge_id, &sig, &kp.public_key)
+            .unwrap();
+        assert_eq!(session.did, kp.did);
+        assert_eq!(session.method, LoginMethod::SignatureChallenge);
+    }
+
+    #[test]
+    fn replaced_phone_denied_when_document_removes_old_number() {
+        let kp = KeyPair::generate().unwrap();
+        let old_phone = "+8613800138000";
+        let new_phone = "+8613912345678";
+        let resolver = Arc::new(MockResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_times: 0,
+            doc: doc_with_phones(&kp.did, &[new_phone]), // 新文档已移除旧号
+        });
+        let (mgr, sender, index) = manager_with_resolver(
+            Arc::clone(&resolver) as Arc<dyn DidDocumentResolver>
+        );
+        preset_binding(&index, old_phone, &kp);
+
+        let req = mgr
+            .request_otp(new_phone, None, OtpPurpose::Register)
+            .unwrap();
+        let code = sender.take_code(&req.phone_e164).unwrap();
+        mgr.replace_phone_with_otp(&kp, old_phone, new_phone, None, &code)
+            .unwrap();
+
+        assert_eq!(
+            mgr.request_otp(old_phone, None, OtpPurpose::LoginOrRecover)
+                .unwrap_err(),
+            PhoneAuthError::NotFound(old_phone.into())
+        );
+        assert_eq!(
+            mgr.issue_login_challenge(old_phone, None).unwrap_err(),
+            PhoneAuthError::NotFound(old_phone.into())
+        );
+    }
+
+    #[test]
+    fn primary_index_hit_skips_document_resolver() {
+        let kp = KeyPair::generate().unwrap();
+        let phone = "+8613800138000";
+        let resolver = Arc::new(MockResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_times: 0,
+            doc: doc_with_phones(&kp.did, &[phone]),
+        });
+        let (mgr, sender, index) = manager_with_resolver(
+            Arc::clone(&resolver) as Arc<dyn DidDocumentResolver>
+        );
+        preset_binding(&index, phone, &kp);
+
+        let req = mgr
+            .request_otp(phone, None, OtpPurpose::LoginOrRecover)
+            .unwrap();
+        let code = sender.take_code(&req.phone_e164).unwrap();
+        assert_eq!(mgr.login_with_otp(phone, None, &code).unwrap().did, kp.did);
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

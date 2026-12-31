@@ -174,6 +174,12 @@ manager.replace_phone_and_republish_with_otp(
 签名挑战一次性消费且校验当前索引绑定（换绑后旧挑战/旧密钥失效）。
 `MemoryOtpSender` 仅用于测试，生产环境必须实现真实短信网关并妥善保护手机号索引文件（0600）。
 
+**换绑旧号兜底重试**：仅更新索引的换绑（`replace_phone_with_otp`）后，旧号在主索引未命中时，
+会按原 DID 当前索引指向的公开 DID 文档反查（有界重试，默认 2 轮）；只要文档仍声明该手机号，
+旧号仍可通过 OTP / 签名挑战登录。重发 DID 文档移除旧号（`replace_phone_and_republish_with_otp`）
+或号码被其他 DID 重新绑定后，兜底立即失效。可通过 `PhoneAccountConfig::document_fallback_retries`
+调整重试轮数，或通过 `PhoneAccountManager::with_document_resolver` 注入自定义文档解析器。
+
 ### 运行示例
 
 ```bash
