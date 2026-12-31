@@ -66,5 +66,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         recovered.phone_e164, recovered.did, recovered.recovery_count
     );
 
+    // C：同一 DID 追加多个手机号，任一号码均可登录
+    let extra = "+8613700000000";
+    let req = accounts.request_otp(extra, None, OtpPurpose::Register)?;
+    let code = sender.take_code(&req.phone_e164).unwrap();
+    accounts.attach_phone_with_otp(&new_kp, extra, None, &code)?;
+    println!("当前 DID 名下手机号: {:?}", accounts.get_phones_by_did(&new_kp.did)?);
+
+    // C：换手机绑定（旧号解绑、新号绑定到同一 DID）
+    let replacement = "+8613612345678";
+    let req = accounts.request_otp(replacement, None, OtpPurpose::Register)?;
+    let code = sender.take_code(&req.phone_e164).unwrap();
+    let swapped = accounts.replace_phone_with_otp(
+        &new_kp, extra, replacement, None, &code,
+    )?;
+    println!("换手机绑定: {} -> {} (DID 不变: {})", extra, swapped.phone_e164, swapped.did);
+
     Ok(())
 }

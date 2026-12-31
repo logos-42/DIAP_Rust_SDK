@@ -290,6 +290,133 @@ async fn e2e_different_phones_register_login_and_recover() {
 }
 
 #[tokio::test]
+async fn e2e_c_multiple_phones_and_change_phone() {
+    let (api_url, _store, server) = start_mock_ipfs().await;
+    let index = Arc::new(FilePhoneIndex::open(
+        std::env::temp_dir().join(format!("diap_phone_c_{}.json", uuid::Uuid::new_v4())),
+    )
+    .unwrap());
+    let sender = Arc::new(MemoryOtpSender::new());
+    let mgr = make_manager(
+        api_url.clone(),
+        Arc::clone(&index) as Arc<dyn PhoneIndex>,
+        Arc::clone(&sender) as Arc<dyn OtpSender>,
+    );
+
+    let kp = KeyPair::generate().unwrap();
+    let phone_primary = "+8613800138000";
+    let phone_second = "+8613912345678";
+    let phone_third = "+8613700000000";
+    let phone_new = "+8613612345678";
+
+    // 1. 注册主号并追加两个手机号到同一 DID
+    let code = request_code(&mgr, &sender, phone_primary, OtpPurpose::Register).await;
+    let registered = mgr
+        .register_with_otp(&agent_info("multi-phone"), &kp, &peer_id(), phone_primary, None, &code)
+        .await
+        .unwrap();
+    for phone in [phone_second, phone_third] {
+        let code = request_code(&mgr, &sender, phone, OtpPurpose::Register).await;
+        let binding = mgr.attach_phone_with_otp(&kp, phone, None, &code).unwrap();
+        assert_eq!(binding.did, kp.did);
+    }
+    assert_eq!(index.get_by_did(&kp.did).unwrap().len(), 3);
+
+    // 2. 任一号码均可签名挑战登录
+    for phone in [phone_primary, phone_second, phone_third] {
+        let challenge = mgr.issue_login_challenge(phone, None).unwrap();
+        let sig = sign_login_challenge(&challenge, &kp).unwrap();
+        assert_eq!(
+            mgr.verify_login_challenge(&challenge.challenge_id, &sig, &kp.public_key)
+                .unwrap()
+                .did,
+            kp.did
+        );
+    }
+
+    // 3. 换手机绑定 + 重新发布 DID 文档（旧号从索引与公开文档同时移除）
+    let code = request_code(&mgr, &sender, phone_new, OtpPurpose::Register).await;
+    let republished = mgr
+        .replace_phone_and_republish_with_otp(
+            &agent_info("multi-phone"),
+            &kp,
+            &peer_id(),
+            phone_primary,
+            phone_new,
+            None,
+            &code,
+        )
+        .await
+        .unwrap();
+    assert_eq!(republished.binding.phone_e164, phone_new);
+    assert_eq!(republished.binding.did, kp.did);
+    assert_ne!(republished.registration.cid, registered.registration.cid);
+
+    let phone_numbers: Vec<&str> = republished
+        .registration
+        .did_document
+        .service
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter(|s| s.service_type == "phone")
+        .map(|s| s.service_endpoint["phoneNumber"].as_str().unwrap())
+        .collect();
+    assert_eq!(phone_numbers.len(), 3);
+    assert!(phone_numbers.contains(&phone_new));
+    assert!(phone_numbers.contains(&phone_second));
+    assert!(phone_numbers.contains(&phone_third));
+    assert!(!phone_numbers.contains(&phone_primary));
+
+    // 从新 CID 拉回文档并确认内容一致
+    let ipfs = IpfsClient::new_with_remote_node(api_url.clone(), api_url.clone(), 10);
+    let fetched = get_did_document_from_cid(&ipfs, &republished.registration.cid)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&fetched).unwrap(),
+        serde_json::to_value(&republished.registration.did_document).unwrap()
+    );
+
+    // 4. 索引中所有号码的 CID 均已刷新到新文档，旧号无法登录
+    assert!(index.get(phone_primary).unwrap().is_none());
+    let all = index.get_by_did(&kp.did).unwrap();
+    assert_eq!(all.len(), 3);
+    for binding in &all {
+        assert_eq!(binding.cid, republished.registration.cid);
+    }
+    assert_eq!(
+        mgr.issue_login_challenge(phone_primary, None).unwrap_err(),
+        PhoneAuthError::NotFound(phone_primary.into())
+    );
+
+    // 新号与其他号均可 OTP + 签名挑战登录
+    for phone in [phone_new, phone_second] {
+        let code = request_code(&mgr, &sender, phone, OtpPurpose::LoginOrRecover).await;
+        let session = mgr.login_with_otp(phone, None, &code).unwrap();
+        assert_eq!(session.did, kp.did);
+        assert_eq!(session.cid, republished.registration.cid);
+        let challenge = mgr.issue_login_challenge(phone, None).unwrap();
+        let sig = sign_login_challenge(&challenge, &kp).unwrap();
+        assert_eq!(
+            mgr.verify_login_challenge(&challenge.challenge_id, &sig, &kp.public_key)
+                .unwrap()
+                .did,
+            kp.did
+        );
+    }
+
+    // 5. 文件索引持久化
+    let reopened = FilePhoneIndex::open(index.path()).unwrap();
+    assert_eq!(reopened.get_by_did(&kp.did).unwrap().len(), 3);
+    assert!(reopened.get(phone_new).unwrap().is_some());
+    assert!(reopened.get(phone_primary).unwrap().is_none());
+
+    let _ = std::fs::remove_file(index.path());
+    server.abort();
+}
+
+#[tokio::test]
 async fn e2e_memory_index_and_repeated_registration_conflict() {
     let (api_url, _store, server) = start_mock_ipfs().await;
     let index = Arc::new(MemoryPhoneIndex::new());

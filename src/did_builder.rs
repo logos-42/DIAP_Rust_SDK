@@ -143,6 +143,34 @@ impl DIDBuilder {
         )
     }
 
+    /// 批量添加手机号服务（E.164，按出现顺序去重；首个 id 为 `#phone`，其余为 `#phone-2`...）
+    pub fn add_phone_services(&mut self, phone_numbers_e164: &[String]) -> &mut Self {
+        self.services.retain(|service| service.service_type != "phone");
+        let mut seen = Vec::with_capacity(phone_numbers_e164.len());
+        for phone in phone_numbers_e164 {
+            if seen.iter().any(|p: &String| p == phone) {
+                continue;
+            }
+            seen.push(phone.clone());
+            let id = if seen.len() == 1 {
+                "#phone".to_string()
+            } else {
+                format!("#phone-{}", seen.len())
+            };
+            self.services.push(Service {
+                id,
+                service_type: "phone".to_string(),
+                service_endpoint: serde_json::json!({
+                    "phoneNumber": phone,
+                    "scheme": "tel",
+                }),
+                pubsub_topics: None,
+                network_addresses: None,
+            });
+        }
+        self
+    }
+
     /// 添加PubSub服务端点
     pub fn add_pubsub_service(
         &mut self, 
@@ -526,6 +554,36 @@ mod tests {
             Some("+8613800138000")
         );
         assert_eq!(phone_service.id, "#phone");
+    }
+
+    #[test]
+    fn test_multiple_phone_services_in_did_document() {
+        let keypair = KeyPair::generate().unwrap();
+        let libp2p_keypair = LibP2PKeypair::generate_ed25519();
+        let peer_id = PeerId::from(libp2p_keypair.public());
+        let ipfs_client = IpfsClient::new(None, None, None, None, 30);
+        let mut builder = DIDBuilder::new(ipfs_client);
+        builder.add_phone_services(&[
+            "+8613800138000".to_string(),
+            "+8613912345678".to_string(),
+            "+8613800138000".to_string(),
+        ]);
+
+        let signing_key = SigningKey::from_bytes(&keypair.private_key);
+        let encrypted = encrypt_peer_id(&signing_key, &peer_id).unwrap();
+        let did_doc = builder.build_did_document(&keypair, &encrypted).unwrap();
+        let phones: Vec<_> = did_doc
+            .service
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|s| s.service_type == "phone")
+            .collect();
+        assert_eq!(phones.len(), 2);
+        assert_eq!(phones[0].id, "#phone");
+        assert_eq!(phones[0].service_endpoint["phoneNumber"], "+8613800138000");
+        assert_eq!(phones[1].id, "#phone-2");
+        assert_eq!(phones[1].service_endpoint["phoneNumber"], "+8613912345678");
     }
 
     #[test]

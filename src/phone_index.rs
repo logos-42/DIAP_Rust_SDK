@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
 use dashmap::DashMap;
@@ -110,6 +110,29 @@ pub trait PhoneIndex: Send + Sync {
     /// 解绑手机号；`did` 必须与当前绑定一致，否则返回 [`PhoneIndexError::DidMismatch`]。
     fn unbind(&self, phone_e164: &str, did: &str) -> Result<bool, PhoneIndexError>;
 
+    /// 换手机绑定：把同一 DID 名下的 `old_phone_e164` 原子替换为 `new_phone_e164`。
+    ///
+    /// 旧号码必须属于 `did`，新号码未被占用；保留 `bound_at` 之外的元数据并返回新绑定。
+    /// 默认实现为非原子（先解绑再绑定），内置后端均提供原子实现。
+    fn replace_phone(
+        &self,
+        old_phone_e164: &str,
+        new_phone_e164: &str,
+        did: &str,
+        cid: &str,
+        public_key_hex: &str,
+    ) -> Result<PhoneBinding, PhoneIndexError> {
+        self.unbind(old_phone_e164, did)?;
+        let binding = PhoneBinding::new(
+            new_phone_e164.to_string(),
+            did.to_string(),
+            cid.to_string(),
+            public_key_hex.to_string(),
+        );
+        self.bind(binding.clone())?;
+        Ok(binding)
+    }
+
     /// 列出全部绑定记录。
     fn list(&self) -> Result<Vec<PhoneBinding>, PhoneIndexError>;
 }
@@ -127,6 +150,8 @@ pub struct MemoryPhoneIndex {
     bindings: Arc<DashMap<String, PhoneBinding>>,
     /// did -> 该 DID 名下的 phone_e164 集合
     by_did: Arc<DashMap<String, HashSet<String>>>,
+    /// 跨键写操作（换号、解绑+绑定）串行化；读路径不加锁
+    write_guard: Arc<Mutex<()>>,
 }
 
 impl MemoryPhoneIndex {
@@ -167,7 +192,14 @@ impl MemoryPhoneIndex {
         Ok(())
     }
 
+    fn write_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, PhoneIndexError> {
+        self.write_guard
+            .lock()
+            .map_err(|e| PhoneIndexError::Storage(format!("索引写锁中毒: {e}")))
+    }
+
     fn bind_inner(&self, binding: PhoneBinding) -> Result<(), PhoneIndexError> {
+        let _guard = self.write_guard()?;
         let key = normalize_key(&binding.phone_e164)?;
         if let Some(mut existing) = self.bindings.get_mut(&key) {
             if existing.did != binding.did {
@@ -212,6 +244,7 @@ impl MemoryPhoneIndex {
         new_cid: &str,
         new_public_key_hex: &str,
     ) -> Result<PhoneBinding, PhoneIndexError> {
+        let _guard = self.write_guard()?;
         let key = normalize_key(phone_e164)?;
         let mut entry = self
             .bindings
@@ -240,6 +273,7 @@ impl MemoryPhoneIndex {
     }
 
     fn unbind_inner(&self, phone_e164: &str, did: &str) -> Result<bool, PhoneIndexError> {
+        let _guard = self.write_guard()?;
         let key = normalize_key(phone_e164)?;
         let current_did = self
             .bindings
@@ -254,6 +288,58 @@ impl MemoryPhoneIndex {
             phones.remove(&key);
         }
         Ok(true)
+    }
+
+    fn replace_phone_inner(
+        &self,
+        old_phone_e164: &str,
+        new_phone_e164: &str,
+        did: &str,
+        cid: &str,
+        public_key_hex: &str,
+    ) -> Result<PhoneBinding, PhoneIndexError> {
+        let _guard = self.write_guard()?;
+        let old_key = normalize_key(old_phone_e164)?;
+        let new_key = normalize_key(new_phone_e164)?;
+
+        let old_binding = self
+            .bindings
+            .get(&old_key)
+            .map(|entry| entry.value().clone())
+            .ok_or_else(|| PhoneIndexError::NotFound(old_key.clone()))?;
+        if old_binding.did != did {
+            return Err(PhoneIndexError::DidMismatch);
+        }
+        if old_key == new_key {
+            let mut entry = self
+                .bindings
+                .get_mut(&new_key)
+                .ok_or_else(|| PhoneIndexError::NotFound(new_key.clone()))?;
+            entry.cid = cid.to_string();
+            entry.public_key_hex = public_key_hex.to_string();
+            entry.updated_at = Utc::now().to_rfc3339();
+            return Ok(entry.value().clone());
+        }
+        if self.bindings.contains_key(&new_key) {
+            return Err(PhoneIndexError::AlreadyBound(new_key));
+        }
+
+        self.bindings.remove(&old_key);
+        if let Some(mut phones) = self.by_did.get_mut(did) {
+            phones.remove(&old_key);
+        }
+        let binding = PhoneBinding::new(
+            new_key.clone(),
+            did.to_string(),
+            cid.to_string(),
+            public_key_hex.to_string(),
+        );
+        self.by_did
+            .entry(did.to_string())
+            .or_default()
+            .insert(new_key.clone());
+        self.bindings.insert(new_key, binding.clone());
+        Ok(binding)
     }
 
     fn list_inner(&self) -> Result<Vec<PhoneBinding>, PhoneIndexError> {
@@ -292,6 +378,17 @@ impl PhoneIndex for MemoryPhoneIndex {
 
     fn unbind(&self, phone_e164: &str, did: &str) -> Result<bool, PhoneIndexError> {
         self.unbind_inner(phone_e164, did)
+    }
+
+    fn replace_phone(
+        &self,
+        old_phone_e164: &str,
+        new_phone_e164: &str,
+        did: &str,
+        cid: &str,
+        public_key_hex: &str,
+    ) -> Result<PhoneBinding, PhoneIndexError> {
+        self.replace_phone_inner(old_phone_e164, new_phone_e164, did, cid, public_key_hex)
     }
 
     fn list(&self) -> Result<Vec<PhoneBinding>, PhoneIndexError> {
@@ -413,6 +510,19 @@ impl PhoneIndex for FilePhoneIndex {
 
     fn unbind(&self, phone_e164: &str, did: &str) -> Result<bool, PhoneIndexError> {
         self.write_locked(|mem| mem.unbind_inner(phone_e164, did))
+    }
+
+    fn replace_phone(
+        &self,
+        old_phone_e164: &str,
+        new_phone_e164: &str,
+        did: &str,
+        cid: &str,
+        public_key_hex: &str,
+    ) -> Result<PhoneBinding, PhoneIndexError> {
+        self.write_locked(|mem| {
+            mem.replace_phone_inner(old_phone_e164, new_phone_e164, did, cid, public_key_hex)
+        })
     }
 
     fn list(&self) -> Result<Vec<PhoneBinding>, PhoneIndexError> {
@@ -566,6 +676,66 @@ mod tests {
                 .recovery_count,
             1
         );
+    }
+
+    #[test]
+    fn multiple_phones_per_did_and_atomic_replace() {
+        let index = MemoryPhoneIndex::new();
+        let b1 = record("+8613800138000", "did:key:z1");
+        let b2 = record("+8613912345678", "did:key:z1");
+        index.bind(b1).unwrap();
+        index.bind(b2).unwrap();
+        assert_eq!(index.get_by_did("did:key:z1").unwrap().len(), 2);
+        assert_eq!(index.len(), 2);
+
+        // 换号：旧号解绑、新号绑定，同一 DID 下号码总数不变
+        let replaced = index
+            .replace_phone("+8613800138000", "+8613700000000", "did:key:z1", "cid-new", "ffee")
+            .unwrap();
+        assert_eq!(replaced.phone_e164, "+8613700000000");
+        assert_eq!(replaced.did, "did:key:z1");
+        assert_eq!(replaced.cid, "cid-new");
+        assert!(index.get("+8613800138000").unwrap().is_none());
+        assert!(index.get("+8613700000000").unwrap().is_some());
+        let phones = index.get_by_did("did:key:z1").unwrap();
+        assert_eq!(phones.len(), 2);
+        assert_eq!(phones[0].phone_e164, "+8613700000000");
+        assert_eq!(phones[1].phone_e164, "+8613912345678");
+
+        // 越权换号（did 不匹配）与新号被占用均失败且原状态不变
+        assert_eq!(
+            index
+                .replace_phone("+8613700000000", "+8613612345678", "did:key:z2", "cid-x", "00")
+                .unwrap_err(),
+            PhoneIndexError::DidMismatch
+        );
+        assert_eq!(
+            index
+                .replace_phone("+8613700000000", "+8613912345678", "did:key:z1", "cid-x", "00")
+                .unwrap_err(),
+            PhoneIndexError::AlreadyBound("+8613912345678".into())
+        );
+        assert!(index.get("+8613700000000").unwrap().is_some());
+    }
+
+    #[test]
+    fn file_index_replace_phone_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phone_index.json");
+        let index = FilePhoneIndex::open(&path).unwrap();
+        index.bind(record("+8613800138000", "did:key:z1")).unwrap();
+        index.bind(record("+8613912345678", "did:key:z1")).unwrap();
+        index
+            .replace_phone("+8613800138000", "+8613700000000", "did:key:z1", "cid-swap", "abcd")
+            .unwrap();
+        let reopened = FilePhoneIndex::open(&path).unwrap();
+        assert_eq!(reopened.len(), 2);
+        assert!(reopened.get("+8613800138000").unwrap().is_none());
+        assert_eq!(
+            reopened.get("+8613700000000").unwrap().unwrap().cid,
+            "cid-swap"
+        );
+        assert_eq!(reopened.get_by_did("did:key:z1").unwrap().len(), 2);
     }
 
     #[test]

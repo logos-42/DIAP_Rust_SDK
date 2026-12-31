@@ -542,6 +542,145 @@ impl PhoneAccountManager {
         })
     }
 
+    /// C：为已有 DID 追加绑定手机号（需验证新手机号 OTP）。
+    ///
+    /// 同一 DID 可绑定多个号码，任一号码均可用于 OTP 登录与签名挑战登录；
+    /// 手机号本身仍保持全局唯一（不能属于两个不同 DID）。
+    pub fn attach_phone_with_otp(
+        &self,
+        keypair: &KeyPair,
+        phone_input: &str,
+        default_region: Option<&str>,
+        otp: &str,
+    ) -> Result<PhoneBinding, PhoneAuthError> {
+        let phone_e164 = normalize_phone_number(phone_input, default_region)
+            .map_err(|e| PhoneAuthError::InvalidPhone(e.to_string()))?;
+        self.verify_otp_e164(&phone_e164, otp)?;
+
+        let cid = match self.index.get(&phone_e164)? {
+            Some(existing) if existing.did != keypair.did => {
+                return Err(PhoneAuthError::AlreadyBound(phone_e164));
+            }
+            Some(existing) => existing.cid, // 同 DID 重复追加视为幂等刷新
+            None => self
+                .index
+                .get_by_did(&keypair.did)?
+                .first()
+                .map(|b| b.cid.clone())
+                .unwrap_or_default(),
+        };
+        self.bind_verified_phone(&phone_e164, keypair, &cid)
+    }
+
+    /// C：换手机绑定（需验证新手机号 OTP），原子解除旧号码并绑定新号码到同一 DID。
+    ///
+    /// 该方法只更新索引；若需同步更新公开 DID 文档，请使用
+    /// [`Self::replace_phone_and_republish_with_otp`]。
+    pub fn replace_phone_with_otp(
+        &self,
+        keypair: &KeyPair,
+        old_phone_input: &str,
+        new_phone_input: &str,
+        default_region: Option<&str>,
+        otp: &str,
+    ) -> Result<PhoneBinding, PhoneAuthError> {
+        let old_e164 = normalize_phone_number(old_phone_input, default_region)
+            .map_err(|e| PhoneAuthError::InvalidPhone(e.to_string()))?;
+        let new_e164 = normalize_phone_number(new_phone_input, default_region)
+            .map_err(|e| PhoneAuthError::InvalidPhone(e.to_string()))?;
+        self.verify_otp_e164(&new_e164, otp)?;
+
+        let old_binding = self
+            .index
+            .get(&old_e164)?
+            .ok_or_else(|| PhoneAuthError::NotFound(old_e164.clone()))?;
+        if old_binding.did != keypair.did {
+            return Err(PhoneAuthError::DidMismatch);
+        }
+
+        let binding = self.index.replace_phone(
+            &old_e164,
+            &new_e164,
+            &keypair.did,
+            &old_binding.cid,
+            &hex::encode(keypair.public_key),
+        )?;
+        Ok(binding)
+    }
+
+    /// C：换手机绑定并重新发布 DID 文档（新号码集合不含旧号码，CID 同步刷新）。
+    ///
+    /// 新手机号 OTP 通过后，以该 DID 私钥重新发布包含全部当前手机号的 DID 文档，
+    /// 再原子替换索引中的旧号码；其余手机号的索引 CID 同步刷新到新文档。
+    pub async fn replace_phone_and_republish_with_otp(
+        &self,
+        agent_info: &AgentInfo,
+        keypair: &KeyPair,
+        libp2p_peer_id: &PeerId,
+        old_phone_input: &str,
+        new_phone_input: &str,
+        default_region: Option<&str>,
+        otp: &str,
+    ) -> Result<PhoneAccountRegistration, PhoneAuthError> {
+        let identity = self
+            .identity_manager
+            .as_ref()
+            .ok_or_else(|| PhoneAuthError::Registration("未配置 IdentityManager".into()))?;
+        let old_e164 = normalize_phone_number(old_phone_input, default_region)
+            .map_err(|e| PhoneAuthError::InvalidPhone(e.to_string()))?;
+        let new_e164 = normalize_phone_number(new_phone_input, default_region)
+            .map_err(|e| PhoneAuthError::InvalidPhone(e.to_string()))?;
+        self.verify_otp_e164(&new_e164, otp)?;
+
+        let existing = self.index.get_by_did(&keypair.did)?;
+        if !existing.iter().any(|b| b.phone_e164 == old_e164) {
+            return Err(PhoneAuthError::NotFound(old_e164));
+        }
+        let mut phones: Vec<String> = existing
+            .into_iter()
+            .filter(|b| b.phone_e164 != old_e164)
+            .map(|b| b.phone_e164)
+            .collect();
+        if !phones.contains(&new_e164) {
+            phones.push(new_e164.clone());
+        }
+        let phone_refs: Vec<&str> = phones.iter().map(|s| s.as_str()).collect();
+        let registration = identity
+            .register_identity_with_phones(
+                agent_info,
+                keypair,
+                libp2p_peer_id,
+                &phone_refs,
+                None,
+            )
+            .await
+            .map_err(|e| PhoneAuthError::Registration(e.to_string()))?;
+
+        let pubkey_hex = hex::encode(keypair.public_key);
+        let binding = self.index.replace_phone(
+            &old_e164,
+            &new_e164,
+            &keypair.did,
+            &registration.cid,
+            &pubkey_hex,
+        )?;
+        // 同步其余手机号的 CID 到新发布的 DID 文档
+        for other in self.index.get_by_did(&keypair.did)? {
+            if other.phone_e164 != new_e164 {
+                self.bind_verified_phone(&other.phone_e164, keypair, &registration.cid)?;
+            }
+        }
+        Ok(PhoneAccountRegistration {
+            registration,
+            binding,
+        })
+    }
+
+    /// C：按 DID 反查其名下所有手机号绑定。
+    pub fn get_phones_by_did(&self, did: &str) -> Result<Vec<PhoneBinding>, PhoneAuthError> {
+        Ok(self.index.get_by_did(did)?)
+    }
+
     /// B：签发一次性签名挑战；手机号未绑定时返回 [`PhoneAuthError::NotFound`]。
     pub fn issue_login_challenge(
         &self,
@@ -656,6 +795,22 @@ mod tests {
             Arc::clone(&index) as Arc<dyn PhoneIndex>,
             Arc::clone(&sender) as Arc<dyn OtpSender>,
             None,
+        ));
+        (mgr, sender, index)
+    }
+
+    /// 无重发冷却的测试管理器（用于需要多次请求 OTP 的场景）。
+    fn manager_no_cooldown() -> (Arc<PhoneAccountManager>, Arc<MemoryOtpSender>, Arc<MemoryPhoneIndex>) {
+        let index = Arc::new(MemoryPhoneIndex::new());
+        let sender = Arc::new(MemoryOtpSender::new());
+        let mgr = Arc::new(PhoneAccountManager::new(
+            Arc::clone(&index) as Arc<dyn PhoneIndex>,
+            Arc::clone(&sender) as Arc<dyn OtpSender>,
+            None,
+            PhoneAccountConfig {
+                otp_resend_cooldown_secs: 0,
+                ..Default::default()
+            },
         ));
         (mgr, sender, index)
     }
@@ -840,6 +995,89 @@ mod tests {
             mgr.request_otp("+8613800138000", None, OtpPurpose::Register)
                 .unwrap_err(),
             PhoneAuthError::AlreadyBound("+8613800138000".into())
+        );
+    }
+
+    #[test]
+    fn attach_multiple_phones_and_replace_phone() {
+        let (mgr, sender, index) = manager_no_cooldown();
+        let kp = KeyPair::generate().unwrap();
+        let other = KeyPair::generate().unwrap();
+        preset_binding(&index, "+8613800138000", &kp);
+
+        // 追加两个号码到同一 DID
+        for phone in ["+8613912345678", "+8613700000000"] {
+            mgr.request_otp(phone, None, OtpPurpose::Register).unwrap();
+            let code = sender.take_code(phone).unwrap();
+            let binding = mgr
+                .attach_phone_with_otp(&kp, phone, None, &code)
+                .unwrap();
+            assert_eq!(binding.did, kp.did);
+        }
+        assert_eq!(mgr.get_phones_by_did(&kp.did).unwrap().len(), 3);
+        assert_eq!(index.len(), 3);
+
+        // 任一号码均可 OTP 登录与签名挑战登录
+        for phone in ["+8613800138000", "+8613912345678", "+8613700000000"] {
+            mgr.request_otp(phone, None, OtpPurpose::LoginOrRecover)
+                .unwrap();
+            let code = sender.take_code(phone).unwrap();
+            assert_eq!(mgr.login_with_otp(phone, None, &code).unwrap().did, kp.did);
+            let challenge = mgr.issue_login_challenge(phone, None).unwrap();
+            let sig = sign_login_challenge(&challenge, &kp).unwrap();
+            assert_eq!(
+                mgr.verify_login_challenge(&challenge.challenge_id, &sig, &kp.public_key)
+                    .unwrap()
+                    .did,
+                kp.did
+            );
+        }
+
+        // 其他 DID 不能追加已占用的号码
+        mgr.request_otp("+8613912345678", None, OtpPurpose::LoginOrRecover)
+            .unwrap();
+        let code = sender.take_code("+8613912345678").unwrap();
+        assert_eq!(
+            mgr.attach_phone_with_otp(&other, "+8613912345678", None, &code)
+                .unwrap_err(),
+            PhoneAuthError::AlreadyBound("+8613912345678".into())
+        );
+
+        // 换号：旧号解绑，新号绑定到同一 DID
+        let new_phone = "+8613612345678";
+        mgr.request_otp(new_phone, None, OtpPurpose::Register)
+            .unwrap();
+        let code = sender.take_code(new_phone).unwrap();
+        let replaced = mgr
+            .replace_phone_with_otp(&kp, "+8613800138000", new_phone, None, &code)
+            .unwrap();
+        assert_eq!(replaced.did, kp.did);
+        assert!(index.get("+8613800138000").unwrap().is_none());
+        assert_eq!(mgr.get_phones_by_did(&kp.did).unwrap().len(), 3);
+        assert_eq!(mgr.get_phones_by_did(&kp.did).unwrap()[0].phone_e164, new_phone);
+
+        // 旧号不再能登录，新号可以
+        assert_eq!(
+            mgr.issue_login_challenge("+8613800138000", None).unwrap_err(),
+            PhoneAuthError::NotFound("+8613800138000".into())
+        );
+        let challenge = mgr.issue_login_challenge(new_phone, None).unwrap();
+        let sig = sign_login_challenge(&challenge, &kp).unwrap();
+        assert_eq!(
+            mgr.verify_login_challenge(&challenge.challenge_id, &sig, &kp.public_key)
+                .unwrap()
+                .did,
+            kp.did
+        );
+
+        // 非属主 DID 无法换号
+        mgr.request_otp("+8613712345678", None, OtpPurpose::Register)
+            .unwrap();
+        let code = sender.take_code("+8613712345678").unwrap();
+        assert_eq!(
+            mgr.replace_phone_with_otp(&other, "+8613912345678", "+8613712345678", None, &code)
+                .unwrap_err(),
+            PhoneAuthError::DidMismatch
         );
     }
 

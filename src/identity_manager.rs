@@ -131,8 +131,42 @@ impl IdentityManager {
     ) -> Result<IdentityRegistration> {
         let normalized = crate::phone::normalize_phone_number(phone_number, default_region)
             .map_err(|e| anyhow::anyhow!("手机号校验失败: {e}"))?;
-        self.register_identity_internal(agent_info, keypair, libp2p_peer_id, Some(&normalized))
-            .await
+        self.register_identity_internal(
+            agent_info,
+            keypair,
+            libp2p_peer_id,
+            Some(std::slice::from_ref(&normalized)),
+        )
+        .await
+    }
+
+    /// 📝 注册身份并绑定多个手机号
+    ///
+    /// 每个号码都会规范化为 E.164 并去重，作为多个 `phone` 服务写入 DID 文档；
+    /// 绑定关系随 CID 固定并由现有 ZKP 覆盖。
+    pub async fn register_identity_with_phones(
+        &self,
+        agent_info: &AgentInfo,
+        keypair: &KeyPair,
+        libp2p_peer_id: &PeerId,
+        phone_numbers: &[&str],
+        default_region: Option<&str>,
+    ) -> Result<IdentityRegistration> {
+        let mut normalized = Vec::with_capacity(phone_numbers.len());
+        for phone in phone_numbers {
+            let e164 = crate::phone::normalize_phone_number(phone, default_region)
+                .map_err(|e| anyhow::anyhow!("手机号校验失败: {e}"))?;
+            if !normalized.contains(&e164) {
+                normalized.push(e164);
+            }
+        }
+        self.register_identity_internal(
+            agent_info,
+            keypair,
+            libp2p_peer_id,
+            if normalized.is_empty() { None } else { Some(&normalized) },
+        )
+        .await
     }
 
     async fn register_identity_internal(
@@ -140,14 +174,14 @@ impl IdentityManager {
         agent_info: &AgentInfo,
         keypair: &KeyPair,
         libp2p_peer_id: &PeerId,
-        phone: Option<&str>,
+        phones: Option<&[String]>,
     ) -> Result<IdentityRegistration> {
         log::info!("🚀 开始身份注册流程（ZKP版本）");
         log::info!("  智能体: {}", agent_info.name);
         log::info!("  DID: {}", keypair.did);
         log::info!("  PeerID: {}", libp2p_peer_id);
-        if let Some(phone) = phone {
-            log::info!("  手机号: {}", phone);
+        if let Some(phones) = phones {
+            log::info!("  手机号列表: {:?}", phones);
         }
 
         // 步骤1: 创建DID构建器并添加服务端点
@@ -157,8 +191,8 @@ impl IdentityManager {
             builder.add_service(&service.service_type, service.endpoint.clone());
         }
 
-        if let Some(phone) = phone {
-            builder.add_phone_service(phone);
+        if let Some(phones) = phones {
+            builder.add_phone_services(phones);
         }
 
         // 步骤2: 创建并发布DID文档（单次上传）

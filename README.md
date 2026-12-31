@@ -153,6 +153,23 @@ let signature = sign_login_challenge(&challenge, &keypair)?;
 let session = manager.verify_login_challenge(&challenge.challenge_id, &signature, &keypair.public_key)?;
 ```
 
+**C：一个 DID 绑定多个手机号 / 换手机绑定**（每个号码各自通过 OTP 验证，号码全局唯一）：
+
+```rust
+// 追加手机号（任一号码均可用于 OTP 登录与签名挑战登录）
+manager.attach_phone_with_otp(&keypair, "+8613912345678", None, &code)?;
+manager.get_phones_by_did(&keypair.did)?;
+
+// 换手机绑定：仅更新索引
+manager.replace_phone_with_otp(&keypair, "+8613800138000", "+8613612345678", None, &code)?;
+
+// 换手机绑定并重新发布 DID 文档（新号码集合不含旧号，CID 同步刷新）
+manager.replace_phone_and_republish_with_otp(
+    &agent_info, &keypair, &peer_id,
+    "+8613800138000", "+8613612345678", None, &code,
+).await?;
+```
+
 安全边界：验证码有 TTL、重发冷却与最大尝试次数，采用常量时间比较并一次性消费；
 签名挑战一次性消费且校验当前索引绑定（换绑后旧挑战/旧密钥失效）。
 `MemoryOtpSender` 仅用于测试，生产环境必须实现真实短信网关并妥善保护手机号索引文件（0600）。
